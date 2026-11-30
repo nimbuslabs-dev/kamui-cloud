@@ -150,7 +150,7 @@ async function main() {
     }
     await card.getByRole('link', { name: 'Open IDE' }).waitFor({ timeout });
     const workspaceReadyMs = Math.round(performance.now() - started);
-    const { page: ide, upgrades } = await openIDE(desktop, dashboard);
+    const { page: ide, upgrades, path: idePath } = await openIDE(desktop, dashboard);
     activePage = ide;
     ide.on('pageerror', error => pageErrors.push(error.message));
     ide.setDefaultTimeout(15_000);
@@ -190,6 +190,38 @@ async function main() {
     await terminal(ide, `for i in 1 2 3 4 5; do content=$(cat '${filename}'); case "$content" in kamui-saved-*) break;; esac; sleep 1; done; printf 'verified-%s:%s\\n' '${suffix}' "$content"`);
     await assertTerminalOutput(ide, outputPrefix + ':' + value);
     const desktopUpgrades = upgrades.length;
+    if (process.env.KAMUI_TEST_IDLE_SECONDS) {
+      const idleSeconds = Number(process.env.KAMUI_TEST_IDLE_SECONDS);
+      assert.ok(idleSeconds >= 6 && idleSeconds <= 30, 'Run the fixture with a 6–30 second workspace idle timeout');
+      const workspacePath = '/api' + idePath.replace('/workspace/', '/workspaces/').slice(0, -1);
+      const git = await desktop.request.get(new URL(workspacePath + '/git/status', base).href);
+      assert.equal(git.status(), 200);
+      const { branch } = await git.json();
+      assert.ok(branch, 'Expected a real Git checkout');
+      const state = async () => {
+        const response = await desktop.request.get(new URL(workspacePath, base).href);
+        assert.equal(response.status(), 200);
+        return (await response.json()).status;
+      };
+      await new Promise(resolve => setTimeout(resolve, (idleSeconds + 4) * 1000));
+      assert.equal(await state(), 'running', 'An open editor did not keep its workspace active');
+      await ide.close();
+      await waitUntil(async () => await state() === 'stopped', 'Abandoned editor lease kept the workspace running', (idleSeconds + 28) * 1000);
+      await dashboard.reload();
+      await card.getByRole('button', { name: 'Start', exact: true }).click();
+      const restored = await openIDE(desktop, dashboard);
+      await openFile(restored.page, filename);
+      await restored.page.locator('.editor .view-lines').getByText(value, { exact: true }).waitFor();
+      const csrf = await (await desktop.request.get(new URL('/api/auth/csrf', base).href)).json();
+      const logout = await desktop.request.post(new URL('/api/auth/logout', base).href, {
+        headers: { Origin: base.origin, 'X-CSRF-Token': csrf.csrfToken },
+      });
+      assert.equal(logout.status(), 200);
+      const live = restored.upgrades.filter(id => !restored.closed.has(id));
+      await assertRevoked(desktop, base, restored, live, 'logout');
+      console.log(JSON.stringify({ idleSeconds, desktopUpgrades, activeEditor: 'running', closedEditor: 'stopped', branch, restoredFile: filename, contents: value, revokedSockets: live.length }));
+      return;
+    }
     await ide.close();
     await card.getByRole('button', { name: 'Restart' }).click();
     await card.getByRole('link', { name: 'Open IDE' }).waitFor({ timeout });

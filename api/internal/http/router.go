@@ -57,6 +57,7 @@ func NewRouterWithServices(
 	runtimeStore *runtime.Store,
 	deployStore *deploy.Store,
 	serviceStores *ServiceStores,
+	lifetime ...context.Context,
 ) (http.Handler, error) {
 	mux := http.NewServeMux()
 	if engine != nil {
@@ -121,8 +122,10 @@ func NewRouterWithServices(
 	mux.HandleFunc("POST /v1/workspaces/{id}/git/pull", workspaceHandler.GitPull)
 	// Workspace IDE proxy (for remote worker workspaces)
 	mux.HandleFunc("GET /v1/workspaces/{id}/ide", workspaceHandler.ProxyIDE)
+	mux.HandleFunc("GET /v1/workspaces/{id}/ide/{path...}", workspaceHandler.ProxyIDE)
 	// Workspace idle shutdown
 	mux.HandleFunc("POST /v1/workspaces/idle-shutdown", workspaceHandler.IdleShutdown)
+	mux.HandleFunc("POST /v1/workspaces/{id}/activity", workspaceHandler.IDEActivity)
 
 	publicMux := http.NewServeMux()
 	publicMux.HandleFunc("GET /healthz", HandleHealthz)
@@ -210,6 +213,9 @@ func NewRouterWithServices(
 
 	authenticated := auth.SessionMiddleware(cfg.Token, validator)(mux)
 	optionalAuth := auth.OptionalSessionMiddleware(cfg.Token, validator)(publicMux)
+	if len(lifetime) != 0 {
+		workspaceHandler.startIdleChecker(lifetime[0])
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, pattern := publicMux.Handler(r); pattern != "" {

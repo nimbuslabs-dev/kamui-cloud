@@ -37,7 +37,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer closeCore()
-	router, err := httpapi.NewRouterWithServices(cfg, reg, queue, engine, idStore, connStore, workerStore, runtimeStore, deployStore, services)
+	router, err := httpapi.NewRouterWithServices(cfg, reg, queue, engine, idStore, connStore, workerStore, runtimeStore, deployStore, services, ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "initialize API: %v\n", err)
 		os.Exit(1)

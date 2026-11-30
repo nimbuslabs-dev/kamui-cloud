@@ -19,18 +19,21 @@ import (
 )
 
 type Workspace struct {
-	ID            string     `json:"id"`
-	ProjectID     string     `json:"project_id,omitempty"`
-	OwnerID       string     `json:"owner_id,omitempty"`
-	Name          string     `json:"name"`
-	RepositoryURL string     `json:"repository_url"`
-	Branch        string     `json:"branch"`
-	Status        string     `json:"status"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	LastActiveAt  *time.Time `json:"last_active_at,omitempty"`
-	ContainerID   string     `json:"container_id,omitempty"`
-	CodeServerURL string     `json:"code_server_url,omitempty"`
+	ID               string     `json:"id"`
+	ProjectID        string     `json:"project_id,omitempty"`
+	WorkloadID       string     `json:"workload_id,omitempty"`
+	OwnerID          string     `json:"owner_id,omitempty"`
+	Name             string     `json:"name"`
+	RepositoryURL    string     `json:"repository_url"`
+	Branch           string     `json:"branch"`
+	Status           string     `json:"status"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	LastActiveAt     *time.Time `json:"last_active_at,omitempty"`
+	LastStoppedAt    *time.Time `json:"last_stopped_at,omitempty"`
+	EditorLeaseUntil *time.Time `json:"editor_lease_until,omitempty"`
+	ContainerID      string     `json:"container_id,omitempty"`
+	CodeServerURL    string     `json:"code_server_url,omitempty"`
 }
 
 type WorkspaceCreate struct {
@@ -155,7 +158,7 @@ func (s *workspaceStore) createOwned(input WorkspaceCreate, projectID, ownerID s
 		ID: "ws-" + hex.EncodeToString(id[:]), ProjectID: projectID, OwnerID: ownerID,
 		Name:          strings.TrimSpace(input.Name),
 		RepositoryURL: input.RepositoryURL, Branch: input.Branch, Status: "stopped",
-		CreatedAt: now, UpdatedAt: now,
+		CreatedAt: now, UpdatedAt: now, LastStoppedAt: &now,
 	}
 	return ws, s.put(ws.ID, &ws)
 }

@@ -16,6 +16,7 @@ test('production Console enforces sessions, CSRF, IDE origins and login limits',
   const password = randomBytes(32).toString('hex');
   const token = randomBytes(32).toString('hex');
   let workspaceCalls = 0;
+  let editorLeases = 0;
   const upstream = createServer(async (request, response) => {
     response.setHeader('Content-Type', 'application/json');
     if (request.headers.authorization !== 'Bearer ' + token || request.headers.cookie) {
@@ -24,6 +25,11 @@ test('production Console enforces sessions, CSRF, IDE origins and login limits',
     }
     if (request.url === '/v1/nodes') {
       response.end('[]');
+      return;
+    }
+    if (request.method === 'POST' && request.url === '/v1/workspaces/ws-12345678/activity?watch=1') {
+      editorLeases++;
+      response.writeHead(204).end();
       return;
     }
     workspaceCalls++;
@@ -120,7 +126,8 @@ test('production Console enforces sessions, CSRF, IDE origins and login limits',
   assert.equal((await request('/api/auth/ide?watch=1', { Cookie, Origin: origin })).status, 403);
   const watch = async Cookie => {
     const lease = await request('/api/auth/ide?watch=1', {
-      Cookie, Origin: origin, 'X-Kamui-Upgrade': 'websocket', timeout: 8000,
+      Cookie, Origin: origin, 'X-Kamui-Upgrade': 'websocket',
+      'X-Kamui-Workspace-ID': 'ws-12345678', timeout: 8000,
     });
     assert.equal(lease.status, 200);
     const reader = lease.body.getReader();
@@ -143,6 +150,8 @@ test('production Console enforces sessions, CSRF, IDE origins and login limits',
 
   assert.equal((await request('/api/auth/logout', { Cookie, Origin: origin, method: 'POST' })).status, 403);
   const [firstLease, secondLease] = await Promise.all([watch(Cookie), watch(Cookie)]);
+  for (let attempt = 0; editorLeases < 2 && attempt < 10; attempt++) await wait(50);
+  assert.equal(editorLeases, 2);
   assert.equal((await request('/api/auth/logout', validMutation)).status, 200);
   assert.equal((await firstLease.read()).done, true);
   assert.equal((await secondLease.read()).done, true);

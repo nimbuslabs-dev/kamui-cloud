@@ -258,6 +258,35 @@ paths:
                   $ref: "#/components/schemas/Workspace"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /v1/workspaces/idle-shutdown:
+    post:
+      tags: [workspaces]
+      operationId: checkIdleWorkspaces
+      summary: Check for idle workspaces in the selected project
+      description: Requires project workspace write permission. A stop retains the managed volume. Active editor leases and in-progress workspace operations are protected.
+      parameters:
+        - in: query
+          name: project_id
+          schema:
+            type: string
+          description: Project to check. Defaults to the active project.
+      responses:
+        "200":
+          description: Idle check completed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Workspace write permission required
+        default:
+          description: Workspace manager or storage error during idle shutdown
   /v1/workspaces/{id}:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -926,6 +955,18 @@ components:
         last_active_at:
           type: string
           format: date-time
+          description: Most recent recorded start, Git operation or authenticated IDE activity.
+        last_stopped_at:
+          type: string
+          format: date-time
+          description: Last confirmed stopped state, when recorded.
+        editor_lease_until:
+          type: string
+          format: date-time
+          description: Expiry of the latest validated editor lease, when present.
+        workload_id:
+          type: string
+          description: Persisted service workload association, when provisioned. Local Compose workspaces do not use this association.
         container_id:
           type: string
         code_server_url:

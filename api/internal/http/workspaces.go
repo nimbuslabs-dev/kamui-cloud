@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -24,18 +28,18 @@ import (
 )
 
 type WorkspaceHandler struct {
-	store           *workspaceStore
-	identity        *identity.Store
-	managerURL      string
-	token           string
-	client          *http.Client
-	operations      chan struct{}
-	hub             *routing.Hub
-	routes          *runtime.Store
-	engine          *core.Engine
-	idleTimeout     time.Duration
-	idleCheckTicker *time.Ticker
-	idleStopCh      chan struct{}
+	store        *workspaceStore
+	identity     *identity.Store
+	managerURL   string
+	token        string
+	client       *http.Client
+	operations   chan struct{}
+	hub          *routing.Hub
+	routes       *runtime.Store
+	engine       *core.Engine
+	idleTimeout  time.Duration
+	activityMu   sync.Mutex
+	idleStopping string
 }
 
 func newWorkspaceHandler(dataPath, managerURL, token string) (*WorkspaceHandler, error) {
@@ -63,62 +67,133 @@ func newWorkspaceHandlerWithIdentity(dataPath, managerURL, token string, id *ide
 		routes:      routes,
 		engine:      engine,
 		idleTimeout: idleTimeout,
-		idleStopCh:  make(chan struct{}),
-	}
-	if idleTimeout > 0 {
-		h.startIdleChecker()
 	}
 	return h, nil
 }
 
-func (h *WorkspaceHandler) startIdleChecker() {
-	h.idleCheckTicker = time.NewTicker(5 * time.Minute)
+func (h *WorkspaceHandler) startIdleChecker(ctx context.Context) {
+	if h.idleTimeout <= 0 {
+		return
+	}
+	interval := min(5*time.Minute, max(time.Second, h.idleTimeout/4))
 	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		for {
 			select {
-			case <-h.idleCheckTicker.C:
-				h.checkIdleWorkspaces()
-			case <-h.idleStopCh:
+			case <-ticker.C:
+				if err := h.checkIdleWorkspaces(ctx, ""); err != nil && ctx.Err() == nil {
+					slog.Warn("workspace idle check", "error", err)
+				}
+			case <-ctx.Done():
 				return
 			}
 		}
 	}()
 }
 
-func (h *WorkspaceHandler) checkIdleWorkspaces() {
+func (h *WorkspaceHandler) checkIdleWorkspaces(ctx context.Context, projectID string) error {
 	if h.idleTimeout <= 0 {
-		return
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	workspaces := h.store.list()
-	now := time.Now().UTC()
-	for _, ws := range workspaces {
-		if ws.Status != "running" {
+	var failures error
+	for _, ws := range h.store.list() {
+		if ctx.Err() != nil {
+			return errors.Join(failures, ctx.Err())
+		}
+		if (projectID != "" && workspaceProjectID(ws) != projectID) || !h.isIdle(ws, time.Now()) {
 			continue
 		}
-		if ws.LastActiveAt == nil {
-			continue
-		}
-		idle := now.Sub(*ws.LastActiveAt)
-		if idle >= h.idleTimeout {
-			// Stop the workspace but keep the volume
-			h.lifecycleInternal(ctx, ws, "stop")
+		select {
+		case h.operations <- struct{}{}:
+			err := h.stopIdleWorkspace(ctx, ws.ID)
+			<-h.operations
+			failures = errors.Join(failures, err)
+		default:
+			// An explicit lifecycle or Git operation owns the mutation slot.
 		}
 	}
+	return failures
 }
 
-func (h *WorkspaceHandler) lifecycleInternal(ctx context.Context, ws Workspace, operation string) {
-	input := any(ws.ID)
-	if operation == "start" {
-		payload := map[string]string{
-			"id": ws.ID, "name": ws.Name,
-			"repository_url": ws.RepositoryURL, "branch": ws.Branch,
-		}
-		input = payload
+func (h *WorkspaceHandler) isIdle(ws Workspace, now time.Time) bool {
+	if ws.Status == "stopped" && ws.LastStoppedAt != nil {
+		return false
 	}
-	_ = h.manager(ctx, http.MethodPost, "/workspace/"+operation, input, nil)
-	// Note: we don't update the store here; the next status check will reflect the change
+	if ws.EditorLeaseUntil != nil && ws.EditorLeaseUntil.After(now) {
+		return false
+	}
+	last := ws.UpdatedAt
+	if last.IsZero() {
+		last = ws.CreatedAt
+	}
+	if ws.LastActiveAt != nil && ws.LastActiveAt.After(last) {
+		last = *ws.LastActiveAt
+	}
+	return now.Sub(last) >= h.idleTimeout
+}
+
+func (h *WorkspaceHandler) stopIdleWorkspace(ctx context.Context, id string) error {
+	ws, exists := h.store.get(id)
+	if !exists || !h.isIdle(ws, time.Now()) {
+		return nil
+	}
+	// Old metadata did not persist the state. Ask the manager before stopping,
+	// including when the prior coordinator lost the response to a stop.
+	status := h.dockerStatus(ctx, ws)
+	h.activityMu.Lock()
+	ws, exists = h.store.get(id)
+	if !exists || !h.isIdle(ws, time.Now()) {
+		h.activityMu.Unlock()
+		return nil
+	}
+	h.idleStopping = id
+	h.activityMu.Unlock()
+	defer func() {
+		h.activityMu.Lock()
+		h.idleStopping = ""
+		h.activityMu.Unlock()
+	}()
+	switch status.Status {
+	case "running", "starting", "error":
+		if failure := h.manager(ctx, http.MethodPost, "/workspace/stop", map[string]string{"workspace_id": id}, nil); failure != nil {
+			return failure
+		}
+	case "stopped":
+	case "unavailable":
+		return managerUnavailable()
+	default:
+		return nil
+	}
+	now := time.Now().UTC()
+	ws.Status, ws.CodeServerURL, ws.ContainerID = "stopped", "", ""
+	ws.UpdatedAt, ws.LastStoppedAt, ws.EditorLeaseUntil = now, &now, nil
+	return h.store.put(id, &ws)
+}
+
+func (h *WorkspaceHandler) recordActivity(id string, editor bool) error {
+	if h.idleTimeout <= 0 {
+		return nil
+	}
+	h.activityMu.Lock()
+	defer h.activityMu.Unlock()
+	ws, exists := h.store.get(id)
+	if !exists || h.idleStopping == id || (ws.Status == "stopped" && ws.LastStoppedAt != nil) {
+		return nil
+	}
+	now := time.Now().UTC()
+	if ws.LastActiveAt != nil && now.Sub(*ws.LastActiveAt) < min(5*time.Second, h.idleTimeout/4) &&
+		(!editor || (ws.EditorLeaseUntil != nil && ws.EditorLeaseUntil.Sub(now) > 10*time.Second)) {
+		return nil
+	}
+	ws.LastActiveAt = &now
+	if editor {
+		expiry := now.Add(15 * time.Second)
+		ws.EditorLeaseUntil = &expiry
+	}
+	return h.store.put(id, &ws)
 }
 
 func validateWorkspaceCreate(input WorkspaceCreate) string {
@@ -228,6 +303,8 @@ type managerFailure struct {
 	status int
 	detail apierr.ErrorDetail
 }
+
+func (e *managerFailure) Error() string { return e.detail.Code + ": " + e.detail.Message }
 
 func (e *managerFailure) write(w http.ResponseWriter) {
 	apierr.WriteError(w, e.status, e.detail.Code, e.detail.Message)
@@ -431,6 +508,10 @@ func (h *WorkspaceHandler) lifecycle(w http.ResponseWriter, r *http.Request, ope
 	}
 	input := any(id)
 	if operation == "start" {
+		if err := h.persistLifecycle(workspace.ID, "starting"); err != nil {
+			apierr.WriteError(w, http.StatusInternalServerError, "storage_error", "could not record workspace startup")
+			return
+		}
 		payload := map[string]string{
 			"id": workspace.ID, "name": workspace.Name,
 			"repository_url": workspace.RepositoryURL, "branch": workspace.Branch,
@@ -445,6 +526,8 @@ func (h *WorkspaceHandler) lifecycle(w http.ResponseWriter, r *http.Request, ope
 		return
 	}
 	if operation == "delete" {
+		h.activityMu.Lock()
+		defer h.activityMu.Unlock()
 		if err := h.store.put(workspace.ID, nil); err != nil {
 			apierr.WriteError(w, http.StatusInternalServerError, "storage_error", "container was removed but workspace metadata could not be removed")
 			return
@@ -453,16 +536,39 @@ func (h *WorkspaceHandler) lifecycle(w http.ResponseWriter, r *http.Request, ope
 		return
 	}
 
-	now := time.Now().UTC()
-	workspace.UpdatedAt = now
-	if operation == "start" {
-		workspace.LastActiveAt = &now
+	workspace = h.dockerStatus(ctx, workspace)
+	state := workspace.Status
+	if operation == "stop" {
+		state = "stopped"
+	} else if state != "running" {
+		state = "starting"
 	}
-	if err := h.store.put(workspace.ID, &workspace); err != nil {
+	if err := h.persistLifecycle(workspace.ID, state); err != nil {
 		apierr.WriteError(w, http.StatusInternalServerError, "storage_error", "workspace operation completed but metadata could not be saved")
 		return
 	}
-	apierr.WriteJSON(w, http.StatusOK, h.dockerStatus(ctx, workspace))
+	saved, _ := h.store.get(workspace.ID)
+	workspace.UpdatedAt, workspace.LastActiveAt, workspace.LastStoppedAt = saved.UpdatedAt, saved.LastActiveAt, saved.LastStoppedAt
+	apierr.WriteJSON(w, http.StatusOK, workspace)
+}
+
+func (h *WorkspaceHandler) persistLifecycle(id, state string) error {
+	h.activityMu.Lock()
+	defer h.activityMu.Unlock()
+	workspace, exists := h.store.get(id)
+	if !exists {
+		return errors.New("workspace metadata missing")
+	}
+	now := time.Now().UTC()
+	workspace.Status, workspace.UpdatedAt = state, now
+	if state == "stopped" {
+		workspace.LastStoppedAt = &now
+		workspace.EditorLeaseUntil = nil
+	} else {
+		workspace.LastStoppedAt = nil
+		workspace.LastActiveAt = &now
+	}
+	return h.store.put(id, &workspace)
 }
 
 type GitStatus struct {
@@ -502,6 +608,9 @@ func (h *WorkspaceHandler) git(w http.ResponseWriter, r *http.Request, command s
 	if failure := h.manager(r.Context(), http.MethodPost, "/workspace/git", input, result); failure != nil {
 		failure.write(w)
 		return false
+	}
+	if err := h.recordActivity(workspace.ID, false); err != nil {
+		slog.Warn("record workspace Git activity", "workspace", workspace.ID, "error", err)
 	}
 	return true
 }
@@ -603,18 +712,21 @@ func (h *WorkspaceHandler) ProxyIDE(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, http.StatusServiceUnavailable, "proxy_unavailable", "IDE routing is unavailable")
 		return
 	}
-	// Get the workload ID for this workspace. Workspaces run as service workloads.
-	// We need to find the service workload associated with this workspace.
-	workloadID := "ws-" + workspace.ID
-	route, err := h.routes.RouteLookup(r.Context(), workloadID)
-	if err != nil {
-		// Try to get the container address from the manager for local workspaces
-		if h.hub == nil || h.hub.Get(core.LocalWorker) == nil {
-			apierr.WriteError(w, http.StatusServiceUnavailable, "ide_unavailable", "no live route or tunnel for workspace")
-			return
-		}
+	if workspace.WorkloadID == "" {
+		apierr.WriteError(w, http.StatusServiceUnavailable, "ide_unavailable", "workspace has no assigned IDE workload")
+		return
 	}
-	transport := &http.Transport{DisableKeepAlives: false, ResponseHeaderTimeout: 60 * time.Second}
+	route, err := h.routes.RouteLookup(r.Context(), workspace.WorkloadID)
+	if err != nil || route.ProjectID != workspaceProjectID(workspace) {
+		apierr.WriteError(w, http.StatusServiceUnavailable, "ide_unavailable", "workspace has no live route")
+		return
+	}
+	workload, err := h.engine.Repo.Get(r.Context(), workspace.WorkloadID)
+	if err != nil || workload.Submission.Service != "workspace" || workload.CancelRequested || !liveServiceRoute(route, workload, time.Now()) {
+		apierr.WriteError(w, http.StatusServiceUnavailable, "ide_unavailable", "workspace assignment is no longer live")
+		return
+	}
+	transport := &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 60 * time.Second}
 	host := "kamui-workspace-" + workspace.ID + ":8080"
 	if route.WorkerID == core.LocalWorker {
 		resolver, ok := h.engine.Executor.(ContainerResolver)
@@ -627,7 +739,7 @@ func (h *WorkspaceHandler) ProxyIDE(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteError(w, http.StatusServiceUnavailable, "ide_unavailable", "local workspace is unreachable")
 			return
 		}
-		host = net.JoinHostPort(addr, "8080")
+		host = net.JoinHostPort(addr, strconv.Itoa(route.Port))
 	} else {
 		if h.hub == nil || h.hub.Get(route.WorkerID) == nil {
 			apierr.WriteError(w, http.StatusServiceUnavailable, "ide_unavailable", "the assigned worker has no live tunnel")
@@ -638,7 +750,7 @@ func (h *WorkspaceHandler) ProxyIDE(w http.ResponseWriter, r *http.Request) {
 			if tunnel == nil {
 				return nil, routing.ErrTunnelClosed
 			}
-			return tunnel.DialContext(ctx, route.WorkloadID, route.Fence, 8080)
+			return tunnel.DialContext(ctx, route.WorkloadID, route.Fence, route.Port)
 		}
 	}
 	proxy := &httputil.ReverseProxy{
@@ -647,11 +759,15 @@ func (h *WorkspaceHandler) ProxyIDE(w http.ResponseWriter, r *http.Request) {
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.Out.URL.Scheme = "http"
 			req.Out.URL.Host = host
-			req.Out.URL.Path = strings.TrimPrefix(req.In.URL.Path, "/v1/workspaces/"+workspace.ID+"/ide")
-			req.Out.URL.RawPath = ""
-			req.Out.Header.Del("Authorization")
-			req.Out.Header.Del("Cookie")
-			req.Out.Header.Del("X-Kamui-Token")
+			prefix := "/v1/workspaces/" + workspace.ID + "/ide"
+			req.Out.URL.Path = strings.TrimPrefix(req.In.URL.Path, prefix)
+			req.Out.URL.RawPath = strings.TrimPrefix(req.In.URL.EscapedPath(), prefix)
+			if req.Out.URL.Path == "" {
+				req.Out.URL.Path = "/"
+			}
+			for _, header := range []string{"Authorization", "Cookie", "X-Kamui-Token", "X-CSRF-Token"} {
+				req.Out.Header.Del(header)
+			}
 		},
 		ModifyResponse: func(response *http.Response) error {
 			response.Header.Del("Set-Cookie")
@@ -662,21 +778,40 @@ func (h *WorkspaceHandler) ProxyIDE(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteError(w, http.StatusBadGateway, "ide_unavailable", "the workspace IDE could not complete the request")
 		},
 	}
-	if r.Header.Get("Upgrade") != "" {
-		// WebSocket upgrade - pass through
-		proxy.ServeHTTP(w, r)
-		return
-	}
-	// Regular HTTP request
 	proxy.ServeHTTP(w, r)
 }
 
 // IdleShutdown manually triggers the idle workspace check.
 // POST /v1/workspaces/idle-shutdown
 func (h *WorkspaceHandler) IdleShutdown(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.authorizeProject(w, r, "", identity.PermWorkspaceWrite); !ok {
+	projectID := requestedProjectID(r, "")
+	if _, ok := h.authorizeProject(w, r, projectID, identity.PermWorkspaceWrite); !ok {
 		return
 	}
-	h.checkIdleWorkspaces()
+	if err := h.checkIdleWorkspaces(r.Context(), projectID); err != nil {
+		var failure *managerFailure
+		if errors.As(err, &failure) {
+			failure.write(w)
+		} else {
+			slog.Warn("workspace idle check", "error", err)
+			apierr.WriteError(w, http.StatusInternalServerError, "idle_shutdown_failed", "could not reconcile idle workspaces")
+		}
+		return
+	}
 	apierr.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// IDEActivity accepts only the coordinator operator credential used by the
+// private Console after it has validated the editor's current session.
+func (h *WorkspaceHandler) IDEActivity(w http.ResponseWriter, r *http.Request) {
+	if p, ok := auth.FromContext(r.Context()); !ok || p.AuthMethod != "operator_token" {
+		apierr.WriteError(w, http.StatusForbidden, "forbidden", "operator credential required")
+		return
+	}
+	if err := h.recordActivity(r.PathValue("id"), r.URL.Query().Get("watch") == "1"); err != nil {
+		slog.Warn("record workspace IDE activity", "error", err)
+		apierr.WriteError(w, http.StatusInternalServerError, "storage_error", "could not record workspace activity")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

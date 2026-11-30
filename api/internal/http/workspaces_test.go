@@ -9,7 +9,114 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/auth"
+	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/identity"
 )
+
+func TestIdleWorkspaceReconcilesAndRetriesManagerFailure(t *testing.T) {
+	dataPath := filepath.Join(t.TempDir(), "workspaces.json")
+	h, err := newWorkspaceHandler(dataPath, "http://manager", "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.idleTimeout = time.Minute
+	ws, err := h.store.create(WorkspaceCreate{Name: "Test", RepositoryURL: "https://github.com/octocat/Hello-World.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.UpdatedAt = time.Now().Add(-time.Hour)
+	ws.LastStoppedAt = nil // legacy records did not track the confirmed stop
+	if err := h.store.put(ws.ID, &ws); err != nil {
+		t.Fatal(err)
+	}
+	stops := 0
+	h.client.Transport = managerTransport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/workspace/status":
+			return managerResponse(200, `{"status":"running","container_id":"fixture"}`), nil
+		case "/workspace/stop":
+			var action map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&action); err != nil || action["workspace_id"] != ws.ID {
+				t.Fatalf("incorrect stop contract %v: %v", action, err)
+			}
+			stops++
+			if stops == 1 {
+				return managerResponse(503, `{"error":{"code":"manager_unavailable","message":"unavailable"}}`), nil
+			}
+			return managerResponse(200, ""), nil
+		default:
+			t.Fatalf("unexpected manager path %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	check := func(want int) {
+		t.Helper()
+		res := httptest.NewRecorder()
+		h.IdleShutdown(res, workspaceRequest(http.MethodPost, "", ""))
+		if res.Code != want {
+			t.Fatalf("idle check returned %d, want %d: %s", res.Code, want, res.Body)
+		}
+	}
+	check(http.StatusServiceUnavailable)
+	check(http.StatusOK)
+	reopened, err := openWorkspaceStore(dataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := reopened.get(ws.ID)
+	if !ok || got.Status != "stopped" || !got.UpdatedAt.After(ws.UpdatedAt) || stops != 2 {
+		t.Fatalf("idle stop was not durably reconciled: %+v, stops=%d", got, stops)
+	}
+}
+
+func TestIdleWorkspaceRespectsAuthenticatedEditorLeaseAndBusyOperations(t *testing.T) {
+	h, err := newWorkspaceHandler("", "http://manager", "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := h.store.create(WorkspaceCreate{Name: "Test", RepositoryURL: "https://github.com/octocat/Hello-World.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.idleTimeout = time.Second
+	ws.Status, ws.LastStoppedAt, ws.UpdatedAt = "running", nil, time.Now().Add(-time.Hour)
+	if err := h.store.put(ws.ID, &ws); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/v1/workspaces/"+ws.ID+"/activity?watch=1", nil)
+	r.SetPathValue("id", ws.ID)
+	rec := httptest.NewRecorder()
+	h.IDEActivity(rec, r.WithContext(auth.WithPrincipal(r.Context(), identity.Principal{AuthMethod: "session"})))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("session could publish trusted activity: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.IDEActivity(rec, r.WithContext(auth.WithPrincipal(r.Context(), auth.OperatorPrincipal())))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("operator could not publish trusted activity: %d", rec.Code)
+	}
+	ws, _ = h.store.get(ws.ID)
+	if ws.EditorLeaseUntil == nil || ws.LastActiveAt == nil ||
+		h.isIdle(ws, ws.LastActiveAt.Add(10*time.Second)) ||
+		!h.isIdle(ws, ws.LastActiveAt.Add(16*time.Second)) {
+		t.Fatalf("lease protection must last 15 seconds: %+v", ws)
+	}
+	ws.EditorLeaseUntil, ws.LastActiveAt = nil, nil
+	if err := h.store.put(ws.ID, &ws); err != nil {
+		t.Fatal(err)
+	}
+	h.client.Transport = managerTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("idle check tried to stop a workspace during a manager operation")
+		return nil, nil
+	})
+	h.operations <- struct{}{}
+	defer func() { <-h.operations }()
+	if err := h.checkIdleWorkspaces(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestWorkspaceCreateValidatesRepositoryAndUsesDefaultBranch(t *testing.T) {
 	handler, err := newWorkspaceHandler("", "", "token")

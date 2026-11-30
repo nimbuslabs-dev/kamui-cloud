@@ -10,6 +10,7 @@ services:
       KAMUI_CLI_PORT: "${KAMUI_CLI_PORT:-8443}"
       WORKSPACE_MANAGER_URL: http://workspace-manager:8082
       KAMUI_WORKSPACE_DATA_FILE: /data/workspaces.json
+      KAMUI_WORKSPACE_IDLE_TIMEOUT: "${KAMUI_WORKSPACE_IDLE_TIMEOUT:-30m}"
       KAMUI_CORE_DATA_FILE: /data/kamui-core.sqlite
       KAMUI_CORE_EXECUTOR: manager
     volumes:
