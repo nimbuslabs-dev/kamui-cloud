@@ -123,6 +123,7 @@ func (h *workerHandler) registerWorkerProtocol(publicMux, mux *http.ServeMux, ad
 	publicMux.HandleFunc("POST /v1/workers/{id}/heartbeat", h.heartbeat)
 	publicMux.HandleFunc("POST /v1/workers/{id}/poll", h.poll)
 	publicMux.HandleFunc("POST /v1/workers/{id}/assignments/{workload}/report", h.report)
+	publicMux.HandleFunc("PUT /v1/workers/{id}/assignments/{workload}/outputs", h.workerOutput)
 	publicMux.HandleFunc("GET /v1/workers/{id}/artifacts/{art}/content", h.workerArtifactContent)
 	publicMux.HandleFunc("GET /v1/workers/{id}/tunnel", h.tunnel)
 
@@ -142,6 +143,42 @@ func (h *workerHandler) registerWorkerProtocol(publicMux, mux *http.ServeMux, ad
 	mux.HandleFunc("GET /v1/projects/{id}/scheduling-preferences", h.GetProjectPrefs)
 	mux.HandleFunc("PUT /v1/projects/{id}/scheduling-preferences", h.PutProjectPrefs)
 	mux.HandleFunc("GET /v1/projects/{id}/workers", h.ListProjectWorkers)
+}
+
+func (h *workerHandler) workerOutput(w http.ResponseWriter, r *http.Request) {
+	workerID, ok := h.authenticateWorker(r)
+	if !ok {
+		workerAuthFailed(w, worker.ErrUnauthorized)
+		return
+	}
+	if h.runtime == nil {
+		apierr.WriteError(w, http.StatusServiceUnavailable, "artifacts_unavailable", "artifact storage is not enabled")
+		return
+	}
+	attempt, err := strconv.Atoi(r.Header.Get("X-Kamui-Attempt"))
+	if err != nil {
+		runtimeError(w, runtime.ErrBadInput)
+		return
+	}
+	// Server-wide body deadlines are tuned for JSON control requests.
+	deadline := time.Now().Add(65 * time.Second)
+	if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		runtimeError(w, err)
+		return
+	}
+	ref := runtime.WorkerOutputRef{WorkerID: workerID, WorkloadID: r.PathValue("workload"), Attempt: attempt,
+		Fence: r.Header.Get("X-Kamui-Fence"), Path: r.URL.Query().Get("path")}
+	artifact, err := h.runtime.StoreWorkerOutput(r.Context(), ref, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), r.ContentLength, r.Body)
+	switch {
+	case errors.Is(err, runtime.ErrStaleOutput):
+		apierr.WriteError(w, http.StatusConflict, "stale_assignment", err.Error())
+	case errors.Is(err, runtime.ErrOutputUploadBusy):
+		apierr.WriteError(w, http.StatusTooManyRequests, "output_upload_busy", err.Error())
+	case err != nil:
+		runtimeError(w, err)
+	default:
+		apierr.WriteJSON(w, http.StatusCreated, artifact)
+	}
 }
 
 // tunnel upgrades an authenticated worker connection into the remote service

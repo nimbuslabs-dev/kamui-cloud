@@ -2,11 +2,13 @@
 //! execution, lease renewal, cancellation, reconciliation and reconnects.
 
 use crate::capabilities;
-use crate::client::{AssignmentEnvelope, Coordinator, HealthCheck, Heartbeat, ReportBody, Telemetry};
+use crate::client::{
+    AssignmentEnvelope, Coordinator, HealthCheck, Heartbeat, ReportBody, Telemetry,
+};
 use crate::docker::{self, RunSpec};
-use crate::tunnel;
 use crate::state::{self, WorkerState};
 use crate::telemetry::Sampler;
+use crate::tunnel;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,9 +31,21 @@ struct Tracked {
     last_renew: Instant,
     last_health_probe: Instant,
     envelope: Option<AssignmentEnvelope>,
+    output_transfer: Option<OutputTransfer>,
     /// Retained for diagnostics; execution uses envelope.image.
     #[allow(dead_code)]
     image: String,
+}
+
+struct OutputTransfer {
+    cancelled: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Drop for OutputTransfer {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
@@ -73,14 +87,25 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 .to_string(),
         );
     };
-    let coordinator = Coordinator::new(&state.coordinator, &state.worker_token, ca_file.as_deref())?;
-    println!("worker {} started; coordinator {}", state.worker_id, state.coordinator);
+    let coordinator =
+        Coordinator::new(&state.coordinator, &state.worker_token, ca_file.as_deref())?;
+    println!(
+        "worker {} started; coordinator {}",
+        state.worker_id, state.coordinator
+    );
     WorkerLoop::new(state, coordinator)?.run(ca_file)
 }
 
 impl WorkerLoop {
     fn new(state: WorkerState, coordinator: Coordinator) -> Result<Self, String> {
         let storage_path = state::home();
+        let storage_path = if storage_path.is_absolute() {
+            storage_path
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("worker state path: {e}"))?
+                .join(storage_path)
+        };
         Ok(WorkerLoop {
             state,
             coordinator,
@@ -139,19 +164,16 @@ impl WorkerLoop {
                 self.sleep_interruptible(POLL_INTERVAL - elapsed);
             }
         }
-        println!("worker stopped; owned containers continue running and will be reconciled on restart");
+        println!(
+            "worker stopped; owned containers continue running and will be reconciled on restart"
+        );
         Ok(())
     }
 
     fn clone_for_heartbeat(&self) -> HeartbeatWorker {
         HeartbeatWorker {
             state: self.state.clone(),
-            coordinator: Coordinator::new(
-                &self.state.coordinator,
-                &self.state.worker_token,
-                None,
-            )
-            .expect("heartbeat client"),
+            coordinator: self.coordinator.clone(),
             sampler: Mutex::new(Sampler::new()),
             storage_path: self.storage_path.clone(),
             rtt_ms: Mutex::new(0.0),
@@ -182,7 +204,8 @@ impl WorkerLoop {
             self.stop_workload(&stop.workload_id, &stop.fence);
         }
         for active in &response.active {
-            keep.entry(active.workload_id.clone()).or_insert(active.attempt);
+            keep.entry(active.workload_id.clone())
+                .or_insert(active.attempt);
         }
         self.supervise();
         self.reconcile_containers(&keep);
@@ -214,7 +237,10 @@ impl WorkerLoop {
             );
             if let Err(err) = result {
                 // Requeue at the front so ordering is preserved across reconnects.
-                self.pending.lock().expect("pending reports").insert(0, report);
+                self.pending
+                    .lock()
+                    .expect("pending reports")
+                    .insert(0, report);
                 return Err(err);
             }
         }
@@ -277,14 +303,12 @@ impl WorkerLoop {
                         last_renew: Instant::now(),
                         last_health_probe: Instant::now(),
                         envelope: Some(envelope),
+                        output_transfer: None,
                         image,
                     },
                 );
-                let live: Vec<String> = tracked.keys().cloned().collect();
-                let storage = self.storage_path.clone();
-                let worker = self.state.worker_id.clone();
                 drop(tracked);
-                docker::prune_staging(&storage, &worker, &live);
+                self.prune_inputs();
                 self.queue_report(QueuedReport {
                     workload_id: assignment.workload_id.clone(),
                     fence: assignment.fence.clone(),
@@ -318,11 +342,19 @@ impl WorkerLoop {
 
     /// Authorized pull, volume/network preparation, artifact staging and the
     /// hardened container create. Every step fails closed.
-    fn prepare_and_run(&mut self, spec: &RunSpec, envelope: &AssignmentEnvelope) -> Result<(), String> {
+    fn prepare_and_run(
+        &mut self,
+        spec: &RunSpec,
+        envelope: &AssignmentEnvelope,
+    ) -> Result<(), String> {
         if !envelope.problems.is_empty() {
             return Err(envelope.problems.join("; "));
         }
-        docker::pull(spec, envelope.image_digest.as_str(), envelope.registry_auth.as_ref())?;
+        docker::pull(
+            spec,
+            envelope.image_digest.as_str(),
+            envelope.registry_auth.as_ref(),
+        )?;
         for volume in &envelope.volumes {
             docker::ensure_volume(volume)?;
         }
@@ -331,21 +363,38 @@ impl WorkerLoop {
         }
         let mut staged: Vec<(String, std::path::PathBuf)> = Vec::new();
         for mount in &envelope.artifacts {
-            let path = docker::stage_artifact(&self.state.worker_id, &self.storage_path, &mount.artifact_id, &self.coordinator_for_staging())?;
+            let path = docker::stage_artifact(
+                &self.state.worker_id,
+                &self.storage_path,
+                &mount.artifact_id,
+                &self.coordinator,
+            )?;
             staged.push((mount.path.clone(), path));
         }
-        docker::run_enriched(spec, envelope, &staged)
-    }
-
-    fn coordinator_for_staging(&self) -> Coordinator {
-        Coordinator::new(&self.state.coordinator, &self.state.worker_token, None)
-            .expect("staging client")
+        let outputs = if envelope.outputs.is_empty() {
+            None
+        } else {
+            Some(docker::prepare_output_dir(&self.storage_path, spec)?)
+        };
+        let result = docker::run_enriched(spec, envelope, &staged, outputs.as_deref());
+        if result.is_err() && outputs.is_some() {
+            docker::remove_output_dir(
+                &self.storage_path,
+                &spec.worker_id,
+                &spec.workload_id,
+                spec.attempt,
+            );
+        }
+        result
     }
 
     fn stop_workload(&mut self, workload_id: &str, fence: &str) {
         let attempt = {
             let mut tracked = self.tracked.lock().expect("tracked assignments");
-            tracked.remove(workload_id).map(|t| t.attempt)
+            match tracked.get(workload_id) {
+                Some(item) if item.fence == fence => tracked.remove(workload_id).map(|t| t.attempt),
+                _ => None,
+            }
         };
         let Some(attempt) = attempt else {
             return; // already reported or never adopted; reconciliation cleans up
@@ -354,6 +403,13 @@ impl WorkerLoop {
         let logs = docker::logs_tail(workload_id, attempt).unwrap_or_default();
         let exit_code = docker::inspect(workload_id, attempt).map(|state| state.exit_code as i32);
         let _ = docker::remove(workload_id, attempt);
+        docker::remove_output_dir(
+            &self.storage_path,
+            &self.state.worker_id,
+            workload_id,
+            attempt,
+        );
+        self.prune_inputs();
         self.queue_report(QueuedReport {
             workload_id: workload_id.to_string(),
             fence: fence.to_string(),
@@ -367,6 +423,86 @@ impl WorkerLoop {
                 route_kind: String::new(),
             },
         });
+    }
+
+    fn prune_inputs(&self) {
+        let live: Vec<String> = self
+            .tracked
+            .lock()
+            .expect("tracked assignments")
+            .values()
+            .filter_map(|item| item.envelope.as_ref())
+            .flat_map(|envelope| {
+                envelope
+                    .artifacts
+                    .iter()
+                    .map(|mount| mount.artifact_id.clone())
+            })
+            .collect();
+        docker::prune_staging(&self.storage_path, &self.state.worker_id, &live);
+    }
+
+    /// The upload runs outside the supervision loop so the worker can renew
+    /// leases and process stops while the coordinator receives the artifact.
+    fn output_transfer_finished(
+        &self,
+        workload_id: &str,
+        attempt: i64,
+        fence: &str,
+        outputs: &[String],
+    ) -> bool {
+        let mut tracked = self.tracked.lock().expect("tracked assignments");
+        let Some(item) = tracked.get_mut(workload_id) else {
+            return true;
+        };
+        if let Some(transfer) = &item.output_transfer {
+            return transfer.thread.is_finished();
+        }
+        let coordinator = self.coordinator.clone();
+        let root = self.storage_path.clone();
+        let worker = self.state.worker_id.clone();
+        let workload_id = workload_id.to_string();
+        let fence = fence.to_string();
+        let paths = outputs.to_vec();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let thread = thread::spawn(move || {
+            for path in paths {
+                for retry in 0..3 {
+                    if signal.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let (file, size) =
+                        match docker::open_output(&root, &worker, &workload_id, attempt, &path) {
+                            Ok(Some(output)) => output,
+                            Ok(None) => break,
+                            Err(err) => {
+                                eprintln!("cannot collect {workload_id} output {path}: {err}");
+                                break;
+                            }
+                        };
+                    match coordinator.upload_output(
+                        &worker,
+                        (&workload_id, attempt, &fence),
+                        &path,
+                        file,
+                        size,
+                        Arc::clone(&signal),
+                    ) {
+                        Ok(()) => break,
+                        Err(err) if err.retryable && retry < 2 => {
+                            thread::sleep(Duration::from_secs(1))
+                        }
+                        Err(err) => {
+                            eprintln!("cannot publish {workload_id} output {path}: {}", err.detail);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        item.output_transfer = Some(OutputTransfer { cancelled, thread });
+        false
     }
 
     fn supervise(&mut self) {
@@ -396,7 +532,16 @@ impl WorkerLoop {
                 })
                 .collect()
         };
-        for (workload_id, attempt, fence, running_reported, last_renew, last_health_probe, tracked_envelope) in snapshot {
+        for (
+            workload_id,
+            attempt,
+            fence,
+            running_reported,
+            last_renew,
+            last_health_probe,
+            tracked_envelope,
+        ) in snapshot
+        {
             match docker::inspect(&workload_id, attempt) {
                 Some(state) if state.status == "running" || state.status == "created" => {
                     let now = Instant::now();
@@ -409,7 +554,8 @@ impl WorkerLoop {
                                 exit_code: None,
                                 started: true,
                                 started_at: Some(now_or(&state.started_at)),
-                                log_tail: docker::logs_tail(&workload_id, attempt).unwrap_or_default(),
+                                log_tail: docker::logs_tail(&workload_id, attempt)
+                                    .unwrap_or_default(),
                                 port: None,
                                 route_kind: String::new(),
                             },
@@ -429,11 +575,21 @@ impl WorkerLoop {
                     if let Some(envelope) = &tracked_envelope {
                         if let Some(check) = &envelope.health_check {
                             if now.duration_since(last_health_probe) >= health_interval(check) {
-                                if let Some(t) = self.tracked.lock().expect("tracked assignments").get_mut(&workload_id) {
+                                if let Some(t) = self
+                                    .tracked
+                                    .lock()
+                                    .expect("tracked assignments")
+                                    .get_mut(&workload_id)
+                                {
                                     t.last_health_probe = now;
                                 }
                                 let ready = docker::probe_readiness(&workload_id, attempt, check);
-                                if let Some(t) = self.tracked.lock().expect("tracked assignments").get_mut(&workload_id) {
+                                if let Some(t) = self
+                                    .tracked
+                                    .lock()
+                                    .expect("tracked assignments")
+                                    .get_mut(&workload_id)
+                                {
                                     t.ready_reported = ready;
                                 }
                                 if ready {
@@ -447,7 +603,11 @@ impl WorkerLoop {
                                             started_at: None,
                                             log_tail: String::new(),
                                             port: Some(check.port),
-                                            route_kind: if check.kind == "tcp" { "tcp".into() } else { "http".into() },
+                                            route_kind: if check.kind == "tcp" {
+                                                "tcp".into()
+                                            } else {
+                                                "http".into()
+                                            },
                                         },
                                     });
                                 }
@@ -456,34 +616,41 @@ impl WorkerLoop {
                     }
                 }
                 Some(state) => {
-                    // Exited (or dead): collect declared outputs, then report
-                    // the exit and clean up every artifact of the attempt.
-                    let mut collected: Vec<String> = Vec::new();
-                    if let Some(envelope) = &tracked_envelope {
-                        for output in &envelope.outputs {
-                            match docker::collect_output(&workload_id, attempt, output, &self.storage_path, &self.state.worker_id) {
-                                Ok(path) => collected.push(path.to_string_lossy().to_string()),
-                                Err(err) => eprintln!("output collection failed for {workload_id} at {output}: {err}"),
-                            }
+                    if let Some(envelope) = &tracked_envelope
+                        && !envelope.outputs.is_empty()
+                        && !self.output_transfer_finished(
+                            &workload_id,
+                            attempt,
+                            &fence,
+                            &envelope.outputs,
+                        )
+                    {
+                        if last_renew.elapsed() >= RENEW_INTERVAL {
+                            self.queue_report(QueuedReport {
+                                workload_id: workload_id.clone(),
+                                fence: fence.clone(),
+                                phase: "renew",
+                                body: ReportBody::default(),
+                            });
+                            self.mark_renewed(&workload_id);
                         }
+                        continue;
                     }
                     let logs = docker::logs_tail(&workload_id, attempt).unwrap_or_default();
                     let exit_code = state.exit_code as i32;
                     let started = !state.started_at.is_empty();
                     let _ = docker::remove(&workload_id, attempt);
-                    docker::remove_output_volume(&workload_id, attempt);
-                    let live: Vec<String> = self
-                        .tracked
-                        .lock()
-                        .expect("tracked assignments")
-                        .keys()
-                        .cloned()
-                        .collect();
-                    docker::prune_staging(&self.storage_path, &self.state.worker_id, &live);
+                    docker::remove_output_dir(
+                        &self.storage_path,
+                        &self.state.worker_id,
+                        &workload_id,
+                        attempt,
+                    );
                     self.tracked
                         .lock()
                         .expect("tracked assignments")
                         .remove(&workload_id);
+                    self.prune_inputs();
                     self.queue_report(QueuedReport {
                         workload_id,
                         fence,
@@ -497,7 +664,6 @@ impl WorkerLoop {
                             route_kind: String::new(),
                         },
                     });
-                    let _ = collected;
                 }
                 None => {
                     // The container vanished without our involvement.
@@ -505,6 +671,13 @@ impl WorkerLoop {
                         .lock()
                         .expect("tracked assignments")
                         .remove(&workload_id);
+                    docker::remove_output_dir(
+                        &self.storage_path,
+                        &self.state.worker_id,
+                        &workload_id,
+                        attempt,
+                    );
+                    self.prune_inputs();
                     self.queue_report(QueuedReport {
                         workload_id,
                         fence,
@@ -534,7 +707,6 @@ impl WorkerLoop {
             tracked.last_renew = Instant::now();
         }
     }
-
 
     fn mark_renewed(&self, workload_id: &str) {
         if let Some(tracked) = self
@@ -572,9 +744,14 @@ impl WorkerLoop {
                 owned.workload_id, owned.attempt
             );
             let _ = docker::remove(&owned.workload_id, owned.attempt);
+            docker::remove_output_dir(
+                &self.storage_path,
+                &self.state.worker_id,
+                &owned.workload_id,
+                owned.attempt,
+            );
         }
     }
-
 }
 
 struct HeartbeatWorker {
@@ -590,11 +767,7 @@ impl HeartbeatWorker {
         let mut backoff = HEARTBEAT_INTERVAL;
         while running.load(Ordering::SeqCst) {
             let capabilities = self.capabilities();
-            let telemetry = self
-                .sampler
-                .lock()
-                .expect("sampler")
-                .sample();
+            let telemetry = self.sampler.lock().expect("sampler").sample();
             let rtt = self.rtt_ms.lock().map(|v| *v).unwrap_or(0.0);
             let beat = Heartbeat {
                 capabilities: &capabilities,
@@ -608,7 +781,11 @@ impl HeartbeatWorker {
             match self.coordinator.heartbeat(&self.state.worker_id, &beat) {
                 Ok(measured) => {
                     if let Ok(mut rtt) = self.rtt_ms.lock() {
-                        *rtt = if *rtt <= 0.0 { measured } else { 0.7 * *rtt + 0.3 * measured };
+                        *rtt = if *rtt <= 0.0 {
+                            measured
+                        } else {
+                            0.7 * *rtt + 0.3 * measured
+                        };
                     }
                     backoff = HEARTBEAT_INTERVAL;
                 }
@@ -641,7 +818,11 @@ impl HeartbeatWorker {
 }
 
 fn health_interval(check: &HealthCheck) -> Duration {
-    let seconds = if check.interval_seconds < 5 { 5 } else { check.interval_seconds };
+    let seconds = if check.interval_seconds < 5 {
+        5
+    } else {
+        check.interval_seconds
+    };
     Duration::from_secs(seconds as u64)
 }
 

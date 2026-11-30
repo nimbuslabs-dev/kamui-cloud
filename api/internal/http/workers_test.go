@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -126,6 +128,106 @@ func decodeBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 		t.Fatalf("decode %q: %v", rec.Body.String(), err)
 	}
 	return body
+}
+
+func TestWorkerPublishesDeclaredOutput(t *testing.T) {
+	env := newWorkerTestEnv(t)
+	ctx := t.Context()
+	enrollment := env.do(t, "POST", "/v1/workers/enrollments", env.operator, `{"name":"output-worker","auto_approve":true}`)
+	if enrollment.Code != http.StatusCreated {
+		t.Fatalf("enrollment = %d %s", enrollment.Code, enrollment.Body.String())
+	}
+	token := decodeBody(t, enrollment)["token"].(string)
+	enrolled := env.do(t, "POST", "/v1/workers/enroll", "", fmt.Sprintf(`{"token":%q,"name":"output-worker"}`, token))
+	if enrolled.Code != http.StatusCreated {
+		t.Fatalf("worker enrollment exchange = %d %s", enrolled.Code, enrolled.Body.String())
+	}
+	worker := decodeBody(t, enrolled)
+	workerID, workerToken := worker["worker_id"].(string), worker["worker_token"].(string)
+	workload, _, err := env.coreStore.Submit(ctx, core.Submission{Image: "busybox:1.37", Kind: "job", Outputs: []string{"/out/model", "/out/checkpoint"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workload.Attempt = 1
+	workload.State = core.Running
+	workload.Assignment = &core.Assignment{WorkerID: workerID, Attempt: 1, Fence: "test-fence", LeaseUntil: time.Now().Add(time.Minute)}
+	if err := env.coreStore.Save(ctx, workload, false); err != nil {
+		t.Fatal(err)
+	}
+	putRequest := func(actor, path, fence string, body io.Reader, size int64) *httptest.ResponseRecorder {
+		t.Helper()
+		url := "/v1/workers/" + workerID + "/assignments/" + workload.ID + "/outputs?path=" + path
+		req := httptest.NewRequest(http.MethodPut, url, body)
+		req.ContentLength = size
+		req.Header.Set("Authorization", "Bearer "+actor)
+		req.Header.Set("X-Kamui-Attempt", "1")
+		req.Header.Set("X-Kamui-Fence", fence)
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, req)
+		return w
+	}
+	put := func(actor, path, fence, data string) *httptest.ResponseRecorder {
+		return putRequest(actor, path, fence, strings.NewReader(data), int64(len(data)))
+	}
+	const data = `{"weight":2.5}`
+	first := put(workerToken, "/out/model", "test-fence", data)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("publish = %d %s", first.Code, first.Body.String())
+	}
+	id := decodeBody(t, first)["id"].(string)
+	for _, tc := range []struct {
+		actor, path, fence, data string
+		want                     int
+	}{
+		{workerToken, "/out/model", "test-fence", data, http.StatusCreated},
+		{workerToken, "/out/model", "test-fence", "different", http.StatusConflict},
+		{workerToken, "/out/undeclared", "test-fence", data, http.StatusConflict},
+		{workerToken, "/out/model", "stale", data, http.StatusConflict},
+		{"valid-token", "/out/model", "test-fence", data, http.StatusUnauthorized},
+	} {
+		got := put(tc.actor, tc.path, tc.fence, tc.data)
+		if got.Code != tc.want {
+			t.Fatalf("publish %q with fence %q = %d, want %d: %s", tc.path, tc.fence, got.Code, tc.want, got.Body.String())
+		}
+		if got.Code == http.StatusCreated && decodeBody(t, got)["id"] != id {
+			t.Fatalf("retry changed ID: %s", got.Body.String())
+		}
+	}
+	got := env.do(t, "GET", "/v1/projects/default/artifacts/"+id+"/content", env.operator, "")
+	if got.Code != http.StatusOK || got.Body.String() != data {
+		t.Fatalf("artifact bytes = %d %q", got.Code, got.Body.String())
+	}
+	reader := &readHook{Reader: strings.NewReader(data), beforeRead: func() {
+		current, err := env.coreStore.Get(ctx, workload.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.Assignment.Fence = "next-fence"
+		if err := env.coreStore.Save(ctx, current, false); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	stale := putRequest(workerToken, "/out/checkpoint", "test-fence", reader, int64(len(data)))
+	if stale.Code != http.StatusConflict || reader.beforeRead != nil {
+		t.Fatalf("transfer fenced during streaming = %d %s", stale.Code, stale.Body.String())
+	}
+	var count int
+	if err := env.coreStore.DB().QueryRowContext(ctx, `SELECT count(*) FROM artifacts WHERE kind='checkpoint'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale checkpoint artifact count = %d, err = %v", count, err)
+	}
+}
+
+type readHook struct {
+	io.Reader
+	beforeRead func()
+}
+
+func (r *readHook) Read(p []byte) (int, error) {
+	if r.beforeRead != nil {
+		r.beforeRead()
+		r.beforeRead = nil
+	}
+	return r.Reader.Read(p)
 }
 
 func TestWorkerEnrollmentAndApprovalLifecycle(t *testing.T) {

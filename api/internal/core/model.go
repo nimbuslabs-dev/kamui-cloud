@@ -636,7 +636,7 @@ func (s *Submission) normalizeRuntime() error {
 		if !strings.HasPrefix(mount.ArtifactID, "art-") || len(mount.ArtifactID) > 64 {
 			return errors.New("artifact mounts must reference project artifact IDs")
 		}
-		if !validArtifactPath(mount.Path) {
+		if !strings.HasPrefix(mount.Path, "/kamui/") || !validArtifactPath(mount.Path) {
 			return errors.New("artifact mount paths must be absolute, normalized paths under /kamui/")
 		}
 	}

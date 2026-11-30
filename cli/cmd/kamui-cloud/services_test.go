@@ -1,10 +1,65 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"testing"
 )
+
+func TestTrainResumeSendsRegisteredCheckpoint(t *testing.T) {
+	_, endpoint, token := testCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		err := json.NewDecoder(r.Body).Decode(&body)
+		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/v1/projects/default/training/trn-original/resume" ||
+			body["checkpoint_id"] != "chk-fixture" || body["name"] != "continued" {
+			t.Errorf("resume request = %s %s %+v, %v", r.Method, r.URL, body, err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"id":"trn-continued"}`)
+	})
+	code, out := runCLI(t, "--url", endpoint, "--token-file", token, "train", "resume", "trn-original",
+		"--project", "default", "--checkpoint", "chk-fixture", "--name", "continued")
+	if code != 0 {
+		t.Fatalf("train resume = %d %s", code, out)
+	}
+}
+
+func TestInferDeployLinearModelWithoutImage(t *testing.T) {
+	_, endpoint, token := testCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/projects/default/inference" {
+			t.Errorf("inference deploy = %s %s", r.Method, r.URL)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["name"] != "linear-model" ||
+			body["runtime"] != "linear-json" || body["model_id"] != "mdl-fixture" || body["image"] != nil || body["upstream_url"] != nil {
+			t.Errorf("inference deploy body = %v, %v", body, err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":"inf-fixture"}`)
+	})
+	code, out := runCLI(t, "--url", endpoint, "--token-file", token,
+		"infer", "deploy", "linear-model", "--runtime", "linear-json", "--model", "mdl-fixture", "--project", "default")
+	if code != 0 {
+		t.Fatalf("linear model deploy = %d %s", code, out)
+	}
+}
+
+func TestInferRequestSendsPredictionInput(t *testing.T) {
+	_, endpoint, token := testCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPost ||
+			r.URL.Path != "/v1/projects/default/inference/inf-fixture/proxy/predict" || string(body) != `{"features":[3,1]}` {
+			t.Errorf("prediction request = %s %s %s, %v", r.Method, r.URL, body, err)
+		}
+		_, _ = io.WriteString(w, `{"prediction":5.5}`)
+	})
+	code, out := runCLI(t, "--url", endpoint, "--token-file", token, "infer", "request", "inf-fixture",
+		"--project", "default", "--method", "POST", "--path", "/predict", "--data", `{"features":[3,1]}`)
+	if code != 0 {
+		t.Fatalf("predict = %d %s", code, out)
+	}
+}
 
 func TestBackupRestoreExportMode(t *testing.T) {
 	const id = "bck-0123456789abcdef01234567"

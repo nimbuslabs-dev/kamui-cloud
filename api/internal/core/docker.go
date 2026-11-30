@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +53,7 @@ type ContainerSpec struct {
 	Env         map[string]string `json:"env,omitempty"`
 	Outputs     []string          `json:"outputs,omitempty"`
 	Volumes     []VolumeBinding   `json:"volumes,omitempty"`
+	Artifacts   []ArtifactMount   `json:"artifacts,omitempty"`
 	// RunAsUser overrides the forced nonroot UID for managed infrastructure
 	// images whose entrypoints initialize state directories (e.g. PostgreSQL).
 	// Empty means the image default. Batch and user workloads are always
@@ -91,9 +90,10 @@ type DockerCapacity struct {
 type DockerExecutor struct {
 	client *client.Client
 	scope  string
-	// outputRoot stages declared workload outputs; nil disables output mounts.
+	// outputRoot locates legacy filesystem-staged outputs.
 	outputRoot        string
 	backupHelperImage string
+	outputTransfers   sync.Mutex
 	// Serialize inspect-and-mutate operations so a second Start cannot restart a completed attempt.
 	mutations sync.Mutex
 	// Guarded by mutations. No mutex is held while the archive streams.
@@ -107,9 +107,7 @@ func NewDockerExecutor(cli *client.Client, scope string) (*DockerExecutor, error
 	return &DockerExecutor{client: cli, scope: scope}, nil
 }
 
-// SetOutputRoot configures the coordinator-managed output staging root. Paths
-// are created per attempt with world-writable mode so nonroot workloads can
-// write; only the coordinator reads them back.
+// SetOutputRoot locates historical filesystem-staged outputs for collection.
 func (d *DockerExecutor) SetOutputRoot(root string) { d.outputRoot = root }
 
 func (d *DockerExecutor) Capacity(ctx context.Context) (DockerCapacity, error) {
@@ -136,43 +134,6 @@ func (d *DockerExecutor) Capacity(ctx context.Context) (DockerCapacity, error) {
 	return DockerCapacity{
 		ID: info.ID, OS: info.OSType, Arch: arch, LogicalCPUs: info.NCPU, MemoryTotalBytes: info.MemTotal,
 	}, nil
-}
-
-// outputDir prepares the per-attempt output staging directory.
-func (d *DockerExecutor) outputDir(ref ExecutionRef) string {
-	if d.outputRoot == "" || strings.ContainsRune(ref.WorkloadID, '/') {
-		return ""
-	}
-	dir := filepath.Join(d.outputRoot, "outputs", fmt.Sprintf("%s-%d", ref.WorkloadID, ref.Attempt))
-	if err := os.MkdirAll(dir, 0777); err != nil {
-		return ""
-	}
-	return dir
-}
-
-// CollectOutput reads one declared output file from an exited attempt's
-// output staging directory.
-func (d *DockerExecutor) CollectOutput(ctx context.Context, workloadID string, attempt int, containerPath string) ([]byte, error) {
-	if workloadID == "" || len(workloadID) > 128 || strings.ContainsRune(workloadID, 0) || attempt < 1 {
-		return nil, errors.New("invalid output lookup")
-	}
-	if !strings.HasPrefix(containerPath, "/out/") && containerPath != "/out" {
-		return nil, errors.New("outputs must live under /out/")
-	}
-	base := d.outputDir(ExecutionRef{WorkloadID: workloadID, Attempt: attempt})
-	if base == "" {
-		return nil, errors.New("output staging is not configured")
-	}
-	rel := strings.TrimPrefix(containerPath, "/out/")
-	target := filepath.Join(base, rel)
-	if !strings.HasPrefix(filepath.Clean(target), filepath.Clean(base)+string(os.PathSeparator)) {
-		return nil, errors.New("output path escapes the staging directory")
-	}
-	data, err := os.ReadFile(target)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("output %s was not produced", containerPath)
-	}
-	return data, err
 }
 
 // ensureNetwork idempotently creates a labeled private network.
@@ -207,8 +168,12 @@ func (d *DockerExecutor) name(ref ExecutionRef) string {
 	return fmt.Sprintf("kamui-workload-%x-%d", hash[:16], ref.Attempt)
 }
 
+func validExecutionRef(ref ExecutionRef) bool {
+	return ref.WorkloadID != "" && len(ref.WorkloadID) <= 128 && !strings.ContainsAny(ref.WorkloadID, "/\\\x00") && ref.Attempt >= 1
+}
+
 func (d *DockerExecutor) find(ctx context.Context, ref ExecutionRef) (container.InspectResponse, error) {
-	if ref.WorkloadID == "" || len(ref.WorkloadID) > 128 || strings.ContainsRune(ref.WorkloadID, 0) || ref.Attempt < 1 {
+	if !validExecutionRef(ref) {
 		return container.InspectResponse{}, errors.New("invalid execution reference")
 	}
 	inspected, err := d.client.ContainerInspect(ctx, d.name(ref))
@@ -257,7 +222,7 @@ func (d *DockerExecutor) Create(ctx context.Context, ref ExecutionRef, spec Cont
 		// Images with declared volumes are stateful services; every declared
 		// path must be covered by a managed volume binding, otherwise the
 		// container would write unmanaged state.
-		covered := map[string]bool{}
+		covered := map[string]bool{"/out": len(spec.Outputs) != 0}
 		for _, volume := range spec.Volumes {
 			covered[volume.Target] = true
 		}
@@ -285,6 +250,14 @@ func (d *DockerExecutor) Create(ctx context.Context, ref ExecutionRef, spec Cont
 		spec.Volumes = physical
 	}
 	cfg, host := d.containerConfig(ref, spec, image.ID)
+	if err := d.addArtifactMounts(ctx, ref, spec.Artifacts, host); err != nil {
+		return err
+	}
+	if len(spec.Outputs) != 0 {
+		if err := d.addOutputMount(ctx, ref, host); err != nil {
+			return err
+		}
+	}
 	// The engine computes the user: forced nonroot for user workloads, the
 	// image default for declared managed infrastructure.
 	cfg.User = spec.RunAsUser
@@ -334,22 +307,12 @@ func (d *DockerExecutor) containerConfig(ref ExecutionRef, spec ContainerSpec, i
 		volumeMounts = append(volumeMounts, mount.Mount{Type: mount.TypeVolume, Source: volume.Name, Target: volume.Target,
 			VolumeOptions: &mount.VolumeOptions{NoCopy: volume.noCopy}})
 	}
-	outputBinds := []string{}
-	if len(spec.Outputs) > 0 && d.outputRoot != "" {
-		// An assignment-scoped, coordinator-managed staging directory collects
-		// declared outputs; the workload never chooses the host path.
-		dir := d.outputDir(ref)
-		if dir != "" {
-			outputBinds = append(outputBinds, fmt.Sprintf("%s:/out", dir))
-		}
-	}
 	host := &container.HostConfig{
 		Init:           &init,
 		NetworkMode:    "none",
 		ReadonlyRootfs: true,
 		CapDrop:        []string{"ALL"},
 		SecurityOpt:    []string{"no-new-privileges:true"},
-		Binds:          outputBinds,
 		Mounts:         volumeMounts,
 		Tmpfs:          map[string]string{"/tmp": "rw,nosuid,nodev,noexec,size=32m,mode=1777"},
 		Resources: container.Resources{
@@ -426,10 +389,15 @@ func (d *DockerExecutor) Remove(ctx context.Context, ref ExecutionRef) error {
 	d.mutations.Lock()
 	defer d.mutations.Unlock()
 	inspected, err := d.find(ctx, ref)
-	if err != nil || inspected.ContainerJSONBase == nil {
+	if err != nil {
 		return err
 	}
-	return d.remove(ctx, inspected.ID)
+	if inspected.ContainerJSONBase != nil {
+		if err := d.remove(ctx, inspected.ID); err != nil {
+			return err
+		}
+	}
+	return d.removeAttemptVolume(ctx, ref, "inputs")
 }
 
 func (d *DockerExecutor) remove(ctx context.Context, id string) error {

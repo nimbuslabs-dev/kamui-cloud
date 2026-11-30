@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/core"
@@ -46,16 +47,18 @@ var (
 // Store is the shared runtime metadata store. It shares the coordinator's
 // SQLite database and never stores secret material in plaintext.
 type Store struct {
-	db      *sql.DB
-	master  string
-	root    string
-	maxBlob int64
+	db               *sql.DB
+	master           string
+	root             string
+	maxBlob          int64
+	outputUploads    chan struct{}
+	artifactMutation sync.Mutex
 }
 
 // NewStore opens the runtime store over the coordinator database. root is the
 // storage root for artifact and backup blobs.
 func NewStore(db *sql.DB, masterSecret, root string) *Store {
-	return &Store{db: db, master: masterSecret, root: root, maxBlob: MaxArtifactBytes}
+	return &Store{db: db, master: masterSecret, root: root, maxBlob: MaxArtifactBytes, outputUploads: make(chan struct{}, 4)}
 }
 
 func (s *Store) DB() *sql.DB { return s.db }
@@ -268,6 +271,8 @@ func (s *Store) MarkArtifactDownloaded(ctx context.Context, id string) {
 }
 
 func (s *Store) DeleteArtifact(ctx context.Context, projectID, id string) error {
+	s.artifactMutation.Lock()
+	defer s.artifactMutation.Unlock()
 	dir, err := s.blobPath(projectID, id)
 	if err != nil {
 		return err

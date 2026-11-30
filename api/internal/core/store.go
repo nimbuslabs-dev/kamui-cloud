@@ -39,7 +39,10 @@ var schema006 string
 //go:embed migrations/007.sql
 var schema007 string
 
-const LatestSchemaVersion = 7
+//go:embed migrations/008.sql
+var schema008 string
+
+const LatestSchemaVersion = 8
 
 type Repository interface {
 	EventReader
@@ -156,6 +159,7 @@ func (s *Store) migrate(ctx context.Context) (resultErr error) {
 		{5, schema005},
 		{6, schema006},
 		{7, schema007},
+		{8, schema008},
 	}
 	for _, migration := range migrations {
 		if version < migration.version {
@@ -208,6 +212,12 @@ func (s *Store) SubmitForProject(ctx context.Context, projectID string, spec Sub
 }
 
 func (s *Store) SubmitForProjectAs(ctx context.Context, projectID, submitterID string, spec Submission, key string) (Workload, bool, error) {
+	return s.SubmitForProjectWith(ctx, projectID, submitterID, spec, key, nil)
+}
+
+// SubmitForProjectWith writes a service's metadata in the same transaction as
+// a newly submitted workload and its initial event. Existing submissions skip publish.
+func (s *Store) SubmitForProjectWith(ctx context.Context, projectID, submitterID string, spec Submission, key string, publish func(*sql.Tx, Workload) error) (Workload, bool, error) {
 	var zero Workload
 	if projectID == "" {
 		projectID = defaultProject
@@ -256,6 +266,11 @@ func (s *Store) SubmitForProjectAs(ctx context.Context, projectID, submitterID s
 	}
 	if err := recordEvent(ctx, tx, w); err != nil {
 		return zero, false, err
+	}
+	if publish != nil {
+		if err := publish(tx, w); err != nil {
+			return zero, false, err
+		}
 	}
 	return w, true, tx.Commit()
 }

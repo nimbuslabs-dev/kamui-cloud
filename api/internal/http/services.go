@@ -11,9 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/apierr"
@@ -87,6 +85,7 @@ func (h *servicesHandler) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/projects/{id}/inference", h.ListInferServices)
 	mux.HandleFunc("GET /v1/projects/{id}/inference/{svc}", h.GetInferService)
 	mux.HandleFunc("POST /v1/projects/{id}/inference/{svc}/stop", h.StopInferService)
+	mux.HandleFunc("POST /v1/projects/{id}/inference/{svc}/restart", h.RestartInferService)
 	for _, method := range []string{"GET", "POST"} {
 		mux.HandleFunc(method+" /v1/projects/{id}/inference/{svc}/proxy/{path...}", h.ProxyInference)
 		mux.HandleFunc(method+" /v1/projects/{id}/inference/{svc}/proxy", h.ProxyInference)
@@ -462,29 +461,12 @@ func (h *servicesHandler) SubmitTraining(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	var input struct {
-		Name            string            `json:"name"`
-		Image           string            `json:"image"`
-		ImageDigest     string            `json:"image_digest,omitempty"`
-		Args            []string          `json:"args,omitempty"`
-		Env             map[string]string `json:"env,omitempty"`
-		Resources       core.Resources    `json:"resources"`
-		DatasetArtifact string            `json:"dataset_artifact,omitempty"`
-		Placement       string            `json:"placement,omitempty"`
-		WorkerID        string            `json:"worker_id,omitempty"`
-		TimeoutSeconds  int               `json:"timeout_seconds,omitempty"`
-		MaxRetries      *int              `json:"max_retries,omitempty"`
-	}
+	var input ml.TrainingInput
 	if err := readJSON(w, r, 64<<10, &input); err != nil {
 		apierr.WriteError(w, http.StatusBadRequest, "invalid_request", "invalid training JSON")
 		return
 	}
-	retries := 0
-	if input.MaxRetries != nil {
-		retries = *input.MaxRetries
-	}
-	job, err := h.train.SubmitTraining(r.Context(), projectID, input.Name, input.Image, input.Args, input.ImageDigest,
-		input.Resources, input.DatasetArtifact, "", "", input.Placement, input.WorkerID, input.Env, input.TimeoutSeconds, retries, p.User.ID)
+	job, err := h.train.SubmitTraining(r.Context(), projectID, input, p.User.ID)
 	if err != nil {
 		servicesError(w, err)
 		return
@@ -576,10 +558,8 @@ func (h *servicesHandler) CancelTraining(w http.ResponseWriter, r *http.Request)
 	apierr.WriteJSON(w, http.StatusOK, workload)
 }
 
-// CollectTrainingOutputs gathers declared outputs from a finished local
-// attempt, ingests observed metrics and registers the model artifact blob.
-// Remote-worker outputs are staged by the agent; their coordinator-side
-// registration is a documented PARTIAL for this checkpoint.
+// CollectTrainingOutputs publishes isolated local outputs, reads registered
+// worker outputs and ingests metrics from the finished attempt.
 func (h *servicesHandler) CollectTrainingOutputs(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("id")
 	p, ok := h.authorize(w, r, projectID, identity.PermWorkloadWrite)
@@ -592,51 +572,62 @@ func (h *servicesHandler) CollectTrainingOutputs(w http.ResponseWriter, r *http.
 		return
 	}
 	h.train.SyncTrainingState(r.Context(), &job)
-	if h.engine == nil {
-		servicesError(w, errors.New("scheduler unavailable"))
+	if h.engine == nil || h.routes == nil {
+		apierr.WriteError(w, http.StatusServiceUnavailable, "collect_unavailable", "training output storage is unavailable")
 		return
 	}
-	workload, err := h.engine.Repo.Get(r.Context(), job.WorkloadID)
+	ctx, cancel := context.WithTimeout(r.Context(), 65*time.Second)
+	defer cancel()
+	workload, err := h.engine.Repo.Get(ctx, job.WorkloadID)
 	if err != nil {
 		servicesError(w, err)
+		return
+	}
+	if workload.ProjectID != projectID {
+		servicesError(w, ml.ErrNotFound)
 		return
 	}
 	if !workload.State.Terminal() {
 		apierr.WriteError(w, http.StatusConflict, "still_running", "outputs can be collected only from a finished attempt")
 		return
 	}
-	collector, ok := h.engine.Executor.(OutputCollector)
-	if !ok {
-		apierr.WriteError(w, http.StatusServiceUnavailable, "collect_unavailable", "output collection requires a shared local Docker daemon")
-		return
-	}
-	var ingested int
-	var metricLines []string
-	for _, output := range workload.Submission.Outputs {
-		data, err := collector.CollectOutput(r.Context(), job.WorkloadID, workload.Attempt, output)
-		if err != nil {
-			continue // missing outputs are not fatal; metrics may be absent
+	collector, _ := h.engine.Executor.(core.OutputCollector)
+	outputs := make(map[string]runtime.Artifact)
+	missing := make([]string, 0)
+	var ingested, metricLines int
+	for _, path := range workload.Submission.Outputs {
+		item, err := h.routes.GetWorkloadOutput(ctx, projectID, workload.ID, workload.Attempt, path)
+		if errors.Is(err, runtime.ErrNotFound) && collector != nil && workload.Attempt > 0 {
+			ref := core.ExecutionRef{WorkloadID: workload.ID, Attempt: workload.Attempt}
+			err = collector.StreamOutput(ctx, ref, path, func(size int64, body io.Reader) error {
+				item, err = h.routes.StoreLocalOutput(ctx, projectID, workload.ID, workload.Attempt, path, size, body)
+				return err
+			})
 		}
-		if strings.HasSuffix(output, "metrics.jsonl") {
-			metricLines = strings.Split(strings.TrimSpace(string(data)), "\n")
-			tmp, err := os.CreateTemp("", "metrics-*.jsonl")
-			if err == nil {
-				_, _ = tmp.WriteString(string(data))
-				tmp.Close()
-				ingested, err = h.train.IngestMetrics(r.Context(), job.ID, tmp.Name())
-				if err != nil {
-					os.Remove(tmp.Name())
-					servicesError(w, err)
-					return
-				}
-				os.Remove(tmp.Name())
+		if errors.Is(err, runtime.ErrNotFound) || errors.Is(err, core.ErrOutputNotFound) {
+			missing = append(missing, path)
+			continue
+		}
+		if err != nil {
+			servicesError(w, err)
+			return
+		}
+		outputs[path] = item
+		if path == "/out/metrics.jsonl" {
+			body, _, err := h.routes.OpenArtifact(ctx, item)
+			if err != nil {
+				servicesError(w, err)
+				return
+			}
+			ingested, metricLines, err = h.train.IngestMetrics(ctx, job.ID, item.ID, body)
+			if err := errors.Join(err, body.Close()); err != nil {
+				servicesError(w, err)
+				return
 			}
 		}
 	}
 	apierr.WriteJSON(w, http.StatusOK, map[string]any{
-		"ingested_metrics": ingested,
-		"metric_lines":     len(metricLines),
-		"collector":        p.User.ID,
+		"ingested_metrics": ingested, "metric_lines": metricLines, "collector": p.User.ID, "outputs": outputs, "missing_outputs": missing,
 	})
 }
 
@@ -707,11 +698,6 @@ func (h *servicesHandler) ResumeFromCheckpoint(w http.ResponseWriter, r *http.Re
 		return
 	}
 	apierr.WriteJSON(w, http.StatusAccepted, job)
-}
-
-// OutputCollector is implemented by the local Docker executor.
-type OutputCollector interface {
-	CollectOutput(ctx context.Context, workloadID string, attempt int, containerPath string) ([]byte, error)
 }
 
 func (h *servicesHandler) RegisterModel(w http.ResponseWriter, r *http.Request) {
@@ -789,7 +775,7 @@ func (h *servicesHandler) CreateInferService(w http.ResponseWriter, r *http.Requ
 	}
 	svc, err := h.infer.CreateInferService(r.Context(), projectID, input.Name, input.ModelID, input.Runtime, input.UpstreamURL, input.Image, input.ImageDigest, input.Resources, p.User.ID)
 	if err != nil {
-		servicesError(w, err)
+		inferenceError(w, err)
 		return
 	}
 	if h.ids != nil {
@@ -840,6 +826,22 @@ func (h *servicesHandler) StopInferService(w http.ResponseWriter, r *http.Reques
 	apierr.WriteJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 
+func (h *servicesHandler) RestartInferService(w http.ResponseWriter, r *http.Request) {
+	projectID, id := r.PathValue("id"), r.PathValue("svc")
+	p, ok := h.authorize(w, r, projectID, identity.PermWorkloadWrite)
+	if !ok {
+		return
+	}
+	if err := h.infer.RestartLinear(r.Context(), projectID, id); err != nil {
+		inferenceError(w, err)
+		return
+	}
+	if h.ids != nil {
+		_ = h.ids.RecordAudit(r.Context(), p.User.ID, projectID, "infer.restart", "inference", id, "success", "")
+	}
+	apierr.WriteJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+}
+
 // ProxyInference forwards authorized project requests to the inference
 // service's route. Upstream destinations come from the route registry, never
 // from client-supplied URLs, which prevents arbitrary internal proxying.
@@ -851,6 +853,10 @@ func (h *servicesHandler) ProxyInference(w http.ResponseWriter, r *http.Request)
 	svc, err := h.infer.GetInferService(r.Context(), projectID, r.PathValue("svc"))
 	if err != nil {
 		servicesError(w, err)
+		return
+	}
+	if svc.Runtime == ml.LinearRuntime {
+		h.serveLinearInference(w, r, svc)
 		return
 	}
 	if h.engine == nil || h.routes == nil {
@@ -896,6 +902,43 @@ func (h *servicesHandler) ProxyInference(w http.ResponseWriter, r *http.Request)
 	}
 	proxyService(w, r, host, transport)
 
+}
+
+func (h *servicesHandler) serveLinearInference(w http.ResponseWriter, r *http.Request, svc ml.InferService) {
+	path := r.PathValue("path")
+	if r.Method == http.MethodGet && path == "health" {
+		if _, err := h.infer.EvaluateLinear(r.Context(), svc, nil); err != nil {
+			inferenceError(w, err)
+			return
+		}
+		apierr.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	if r.Method != http.MethodPost || path != "predict" {
+		apierr.WriteError(w, http.StatusNotFound, "not_found", "inference endpoint not found")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, ml.MaxLinearJSON)
+	prediction, err := h.infer.EvaluateLinear(r.Context(), svc, r.Body)
+	if err != nil {
+		inferenceError(w, err)
+		return
+	}
+	apierr.WriteJSON(w, http.StatusOK, map[string]float64{"prediction": prediction})
+}
+
+func inferenceError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		apierr.WriteError(w, http.StatusRequestEntityTooLarge, "too_large", "prediction input exceeds 64 KiB")
+	case errors.Is(err, ml.ErrInferUnavailable):
+		apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "the inference model is unavailable")
+	case errors.Is(err, ml.ErrInferBusy):
+		apierr.WriteError(w, http.StatusTooManyRequests, "inference_busy", err.Error())
+	default:
+		servicesError(w, err)
+	}
 }
 
 // --- SRE / collaboration --------------------------------------------------------------

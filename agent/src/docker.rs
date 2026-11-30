@@ -65,14 +65,18 @@ fn probe(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
 
 /// Server-declared runtimes; an empty result means unknown.
 pub fn runtimes() -> Vec<String> {
-    probe("docker", &["info", "--format", "{{json .Runtimes}}"], PROBE_TIMEOUT)
-        .and_then(|out| serde_json::from_str::<serde_json::Value>(out.trim()).ok())
-        .and_then(|value| {
-            value.as_object().map(|map| {
-                map.keys().cloned().collect::<Vec<String>>()
-            })
-        })
-        .unwrap_or_default()
+    probe(
+        "docker",
+        &["info", "--format", "{{json .Runtimes}}"],
+        PROBE_TIMEOUT,
+    )
+    .and_then(|out| serde_json::from_str::<serde_json::Value>(out.trim()).ok())
+    .and_then(|value| {
+        value
+            .as_object()
+            .map(|map| map.keys().cloned().collect::<Vec<String>>())
+    })
+    .unwrap_or_default()
 }
 
 pub fn image_os(image: &str) -> Option<String> {
@@ -100,7 +104,6 @@ pub struct RunSpec {
     pub attempt: i64,
 }
 
-
 pub fn inspect(workload_id: &str, attempt: i64) -> Option<ContainerState> {
     let name = container_name(workload_id, attempt);
     let out = probe(
@@ -114,16 +117,7 @@ pub fn inspect(workload_id: &str, attempt: i64) -> Option<ContainerState> {
 
 pub fn logs_tail(workload_id: &str, attempt: i64) -> Option<String> {
     let name = container_name(workload_id, attempt);
-    probe(
-        "docker",
-        &[
-            "logs",
-            "--tail",
-            "200",
-            &name,
-        ],
-        PROBE_TIMEOUT,
-    )
+    probe("docker", &["logs", "--tail", "200", &name], PROBE_TIMEOUT)
 }
 
 pub fn stop(workload_id: &str, attempt: i64) -> Result<(), String> {
@@ -179,21 +173,33 @@ pub fn list_owned(worker_id: &str) -> Vec<OwnedContainer> {
             }
         }
         if let (Some(workload), Some(attempt)) = (workload_id, attempt) {
-            owned.push(OwnedContainer { workload_id: workload, attempt });
+            owned.push(OwnedContainer {
+                workload_id: workload,
+                attempt,
+            });
         }
     }
     owned
 }
 
-
 // --- Shared-prerequisite operations: pulls, volumes, networks, staging ----
 
 /// Pull an image authorized by the assignment. A pinned digest must match
 /// after the pull; a failed pull never falls back to a different image.
-pub fn pull(spec: &RunSpec, digest: &str, auth: Option<&crate::client::RegistryAuth>) -> Result<(), String> {
+pub fn pull(
+    spec: &RunSpec,
+    digest: &str,
+    auth: Option<&crate::client::RegistryAuth>,
+) -> Result<(), String> {
     if let Some(auth) = auth {
         // Registry login is scoped to the assignment and immediately revoked.
-        let refs = ["login", auth.host.as_str(), "-u", auth.username.as_str(), "--password-stdin"];
+        let refs = [
+            "login",
+            auth.host.as_str(),
+            "-u",
+            auth.username.as_str(),
+            "--password-stdin",
+        ];
         let mut child = Command::new("docker")
             .args(refs)
             .stdin(Stdio::piped())
@@ -219,7 +225,12 @@ pub fn pull(spec: &RunSpec, digest: &str, auth: Option<&crate::client::RegistryA
     let reference = if digest.is_empty() {
         spec.image.clone()
     } else {
-        let base = spec.image.split(':').next().unwrap_or(&spec.image).to_string();
+        let base = spec
+            .image
+            .split(':')
+            .next()
+            .unwrap_or(&spec.image)
+            .to_string();
         format!("{base}@{digest}")
     };
     let refs = ["pull", "--platform", &platform, reference.as_str()];
@@ -250,7 +261,13 @@ pub fn ensure_volume(volume: &crate::client::VolumeRequest) -> Result<(), String
     // the coordinator's storage policy instead of per-driver options.
     probe(
         "docker",
-        &["volume", "create", "--label", "dev.nimbuslabs.kamui.managed=1", volume.name.as_str()],
+        &[
+            "volume",
+            "create",
+            "--label",
+            "dev.nimbuslabs.kamui.managed=1",
+            volume.name.as_str(),
+        ],
         PROBE_TIMEOUT,
     )
     .map(|_| ())
@@ -264,7 +281,13 @@ pub fn ensure_project_network(network: &str) -> Result<(), String> {
     }
     probe(
         "docker",
-        &["network", "create", "--label", "dev.nimbuslabs.kamui.managed=1", network],
+        &[
+            "network",
+            "create",
+            "--label",
+            "dev.nimbuslabs.kamui.managed=1",
+            network,
+        ],
         PROBE_TIMEOUT,
     )
     .map(|_| ())
@@ -273,8 +296,16 @@ pub fn ensure_project_network(network: &str) -> Result<(), String> {
 
 /// Stage one artifact into the worker-owned staging area. Returns the local
 /// path; the workload later receives a read-only bind of exactly this file.
-pub fn stage_artifact(worker_id: &str, staging_root: &std::path::Path, artifact_id: &str, client: &crate::client::Coordinator) -> Result<std::path::PathBuf, String> {
-    let dir = staging_root.join("artifacts").join(worker_id).join(artifact_id);
+pub fn stage_artifact(
+    worker_id: &str,
+    staging_root: &std::path::Path,
+    artifact_id: &str,
+    client: &crate::client::Coordinator,
+) -> Result<std::path::PathBuf, String> {
+    let dir = staging_root
+        .join("artifacts")
+        .join(worker_id)
+        .join(artifact_id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("staging dir: {e}"))?;
     let target = dir.join("blob");
     if target.exists() {
@@ -283,26 +314,34 @@ pub fn stage_artifact(worker_id: &str, staging_root: &std::path::Path, artifact_
         return Ok(target);
     }
     let tmp = dir.join(".staging");
-    let file = std::fs::File::create(&tmp).map_err(|e| format!("staging file: {e}"))?;
-    let mut writer = std::io::BufWriter::new(file);
-    let mut written = 0u64;
-    {
-        let mut sink = |chunk: &[u8]| -> Result<(), String> {
-            use std::io::Write;
-            writer.write_all(chunk).map_err(|e| format!("staging write: {e}"))?;
+    let result = (|| {
+        use std::io::Write;
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("staging file: {e}"))?;
+        let mut writer = std::io::BufWriter::new(file);
+        let mut written = 0u64;
+        client.download_artifact(worker_id, artifact_id, &mut |chunk| {
             written += chunk.len() as u64;
             if written > MAX_ARTIFACT_BYTES {
                 return Err("staged artifact exceeds the worker limit".into());
             }
-            Ok(())
-        };
-        client.download_artifact(worker_id, artifact_id, &mut sink)?;
-    }
-    {
-        use std::io::Write;
+            writer
+                .write_all(chunk)
+                .map_err(|e| format!("staging write: {e}"))
+        })?;
         writer.flush().map_err(|e| format!("staging flush: {e}"))?;
+        drop(writer);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444))
+                .map_err(|e| format!("staged artifact permissions: {e}"))?;
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| format!("staging rename: {e}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, &target).map_err(|e| format!("staging rename: {e}"))?;
+    result?;
     Ok(target)
 }
 
@@ -322,32 +361,96 @@ pub fn prune_staging(staging_root: &std::path::Path, worker_id: &str, live_ids: 
 
 const MAX_ARTIFACT_BYTES: u64 = 1 << 30;
 
-/// Collect an output path from the exited container into the staging area.
-pub fn collect_output(workload_id: &str, attempt: i64, container_path: &str, staging_root: &std::path::Path, worker_id: &str) -> Result<std::path::PathBuf, String> {
-    let safe = sanitize_output_name(container_path)?;
-    let dir = staging_root.join("outputs").join(worker_id).join(workload_id).join(format!("attempt-{attempt}"));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("output dir: {e}"))?;
-    let target = dir.join(&safe);
-    let source = format!("{}:{}", container_name(workload_id, attempt), container_path);
-    let target_str = target.to_string_lossy().to_string();
-    let refs = ["cp", source.as_str(), target_str.as_str()];
-    probe("docker", &refs, RUN_TIMEOUT)
-        .ok_or_else(|| format!("output collection failed for {container_path}"))
-        .map(|_| target)
+fn output_dir(
+    root: &std::path::Path,
+    worker_id: &str,
+    workload_id: &str,
+    attempt: i64,
+) -> std::path::PathBuf {
+    root.join("outputs")
+        .join(worker_id)
+        .join(format!("{workload_id}-{attempt}"))
 }
 
-fn sanitize_output_name(path: &str) -> Result<String, String> {
-    let name = path.trim_start_matches('/').replace('/', "_");
-    if name.is_empty() || name.len() > 128 || name.contains("..") || name.starts_with('.') {
-        return Err(format!("unsafe output path {path}"));
+/// The worker owns the private parent. The workload can write only in the
+/// directory mounted as /out, and cannot inspect any sibling attempt.
+pub fn prepare_output_dir(
+    root: &std::path::Path,
+    spec: &RunSpec,
+) -> Result<std::path::PathBuf, String> {
+    let dir = output_dir(root, &spec.worker_id, &spec.workload_id, spec.attempt);
+    let worker_dir = dir.parent().ok_or("output directory needs a parent")?;
+    std::fs::create_dir_all(worker_dir).map_err(|e| format!("worker output directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(worker_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("worker output permissions: {e}"))?;
     }
-    Ok(name)
+    std::fs::create_dir(&dir).map_err(|e| format!("create attempt output directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!("attempt output permissions: {e}"));
+        }
+    }
+    Ok(dir)
+}
+
+/// An exited workload can leave arbitrary entries on /out. Follow only the
+/// declared relative path and accept a single regular file.
+pub fn open_output(
+    root: &std::path::Path,
+    worker_id: &str,
+    workload_id: &str,
+    attempt: i64,
+    container_path: &str,
+) -> Result<Option<(std::fs::File, u64)>, String> {
+    let relative = container_path
+        .strip_prefix("/out/")
+        .ok_or("invalid output path")?;
+    let mut path = output_dir(root, worker_id, workload_id, attempt);
+    for part in relative.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {
+            return Err("invalid output path component".into());
+        }
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err("output contains a symbolic link".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("inspect output: {e}")),
+        }
+    }
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| format!("inspect output: {e}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_ARTIFACT_BYTES {
+        return Err("output is not a regular file within the artifact limit".into());
+    }
+    let file = std::fs::File::open(&path).map_err(|e| format!("open output: {e}"))?;
+    Ok(Some((file, metadata.len())))
+}
+
+pub fn remove_output_dir(root: &std::path::Path, worker_id: &str, workload_id: &str, attempt: i64) {
+    let dir = output_dir(root, worker_id, workload_id, attempt);
+    if let Err(err) = std::fs::remove_dir_all(&dir) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("remove attempt output directory for {workload_id}: {err}");
+        }
+    }
 }
 
 /// TCP/HTTP readiness probe against the container address inside a project
 /// network. For isolated containers the probe target is unreachable, which the
 /// caller treats as not-ready rather than ready-by-default.
-pub fn probe_readiness(workload_id: &str, attempt: i64, check: &crate::client::HealthCheck) -> bool {
+pub fn probe_readiness(
+    workload_id: &str,
+    attempt: i64,
+    check: &crate::client::HealthCheck,
+) -> bool {
     let Some(state) = inspect(workload_id, attempt) else {
         return false;
     };
@@ -382,10 +485,17 @@ pub fn container_ip(workload_id: &str, attempt: i64) -> Option<String> {
     let name = container_name(workload_id, attempt);
     let out = probe(
         "docker",
-        &["container", "inspect", "--format", "{{json .NetworkSettings.Networks}}", &name],
+        &[
+            "container",
+            "inspect",
+            "--format",
+            "{{json .NetworkSettings.Networks}}",
+            &name,
+        ],
         PROBE_TIMEOUT,
     )?;
-    let networks: std::collections::HashMap<String, serde_json::Value> = serde_json::from_str(out.trim()).ok()?;
+    let networks: std::collections::HashMap<String, serde_json::Value> =
+        serde_json::from_str(out.trim()).ok()?;
     for (_name, settings) in networks {
         if let Some(ip) = settings.get("IPAddress").and_then(|v| v.as_str()) {
             if !ip.is_empty() {
@@ -402,11 +512,19 @@ pub fn container_ip(workload_id: &str, attempt: i64) -> Option<String> {
 /// sources are always worker-staged paths, never client-chosen host paths.
 use crate::client::AssignmentEnvelope;
 
-pub fn run_enriched(spec: &RunSpec, envelope: &AssignmentEnvelope, staged: &[(String, std::path::PathBuf)]) -> Result<(), String> {
+pub fn run_enriched(
+    spec: &RunSpec,
+    envelope: &AssignmentEnvelope,
+    staged: &[(String, std::path::PathBuf)],
+    output_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
     let os = image_os(&spec.image)
         .ok_or_else(|| format!("image {} is not available locally", spec.image))?;
     if os != "linux" {
-        return Err(format!("image {} requires {} OS, workers run Linux containers", spec.image, os));
+        return Err(format!(
+            "image {} requires {} OS, workers run Linux containers",
+            spec.image, os
+        ));
     }
     let name = container_name(&spec.workload_id, spec.attempt);
     let cpu = (spec.cpu_millis as f64 / 1000.0).max(0.01);
@@ -461,7 +579,10 @@ pub fn run_enriched(spec: &RunSpec, envelope: &AssignmentEnvelope, staged: &[(St
             volume.target.clone()
         };
         args.push("--mount".into());
-        args.push(format!("type=volume,source={},target={}", volume.name, target));
+        args.push(format!(
+            "type=volume,source={},target={}",
+            volume.name, target
+        ));
     }
     // Staged artifacts bind read-only from the worker-owned staging area.
     for (container_path, local) in staged {
@@ -472,13 +593,13 @@ pub fn run_enriched(spec: &RunSpec, envelope: &AssignmentEnvelope, staged: &[(St
             container_path
         ));
     }
-    if !envelope.outputs.is_empty() {
-        // An assignment-scoped scratch volume collects declared outputs.
+    if let Some(dir) = output_dir {
+        let dir = dir
+            .to_str()
+            .filter(|path| !path.contains(','))
+            .ok_or("invalid worker output directory")?;
         args.push("--mount".into());
-        args.push(format!(
-            "type=volume,source=kamui-out-{}-{},target=/out",
-            spec.workload_id, spec.attempt
-        ));
+        args.push(format!("type=bind,source={dir},target=/out"));
     }
     if !envelope.project_network.is_empty() {
         args.push("--network".into());
@@ -507,13 +628,6 @@ pub fn run_enriched(spec: &RunSpec, envelope: &AssignmentEnvelope, staged: &[(St
     Ok(())
 }
 
-/// Remove the assignment output volume after outputs were collected (or when
-/// nothing was declared).
-pub fn remove_output_volume(workload_id: &str, attempt: i64) {
-    let volume = format!("kamui-out-{workload_id}-{attempt}");
-    let _ = probe("docker", &["volume", "rm", &volume], STOP_TIMEOUT);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +645,38 @@ mod tests {
         // integration demo.
         let cpu = (250_f64 / 1000.0).max(0.01);
         assert_eq!(cpu, 0.25);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_reader_only_accepts_regular_paths_inside_the_attempt() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("kamui-output-test-{}", std::process::id()));
+        let dir = output_dir(&root, "wk-test", "wl-test", 1);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model"), b"weights").unwrap();
+        symlink(&dir, dir.join("link")).unwrap();
+        symlink(dir.join("model"), dir.join("linked-model")).unwrap();
+
+        for path in [
+            "/out/link/model",
+            "/out/linked-model",
+            "/out/../model",
+            "/etc/passwd",
+        ] {
+            assert!(open_output(&root, "wk-test", "wl-test", 1, path).is_err());
+        }
+        let (mut model, size) = open_output(&root, "wk-test", "wl-test", 1, "/out/model")
+            .unwrap()
+            .unwrap();
+        let mut content = String::new();
+        model.read_to_string(&mut content).unwrap();
+        assert_eq!((content.as_str(), size), ("weights", 7));
+        assert!(
+            open_output(&root, "wk-test", "wl-test", 2, "/out/model")
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

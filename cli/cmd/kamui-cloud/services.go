@@ -385,10 +385,12 @@ func (a *app) trainCommand() *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dataset, _ := cmd.Flags().GetString("dataset")
+			checkpointResume, _ := cmd.Flags().GetBool("checkpoint-resume")
 			cpu, _ := cmd.Flags().GetInt64("cpu-millis")
 			memory, _ := cmd.Flags().GetInt64("memory-bytes")
 			gpus, _ := cmd.Flags().GetInt("gpus")
 			placement, _ := cmd.Flags().GetString("placement")
+			worker, _ := cmd.Flags().GetString("node")
 			timeout, _ := cmd.Flags().GetInt("timeout")
 			imageArgs := []string{}
 			if len(args) > 2 {
@@ -396,17 +398,19 @@ func (a *app) trainCommand() *cobra.Command {
 			}
 			body := map[string]any{
 				"name": args[0], "image": args[1], "args": imageArgs,
-				"dataset_artifact": dataset, "placement": placement, "timeout_seconds": timeout,
+				"dataset_artifact": dataset, "checkpoint_resume": checkpointResume, "placement": placement, "worker_id": worker, "timeout_seconds": timeout,
 				"resources": map[string]any{"cpu_millis": cpu, "memory_bytes": memory, "gpu_count": gpus},
 			}
 			return a.serviceSend(cmd, "POST", svcProjectPath("/training"), body)
 		},
 	}
 	trainSubmit.Flags().String("dataset", "", "Dataset artifact ID mounted at /kamui/dataset")
+	trainSubmit.Flags().Bool("checkpoint-resume", false, "Opt a digest-pinned image into KAMUI_CHECKPOINT_PATH and KAMUI_CHECKPOINT_STEP")
 	trainSubmit.Flags().Int64("cpu-millis", 0, "CPU request in millicores")
 	trainSubmit.Flags().Int64("memory-bytes", 0, "Memory request in bytes")
 	trainSubmit.Flags().Int("gpus", 0, "GPU count requested")
 	trainSubmit.Flags().String("placement", "auto", "auto, manual or preferred")
+	trainSubmit.Flags().String("node", "", "Worker ID for manual placement")
 	trainSubmit.Flags().Int("timeout", 0, "Training timeout in seconds")
 	group.AddCommand(trainSubmit)
 	group.AddCommand(&cobra.Command{
@@ -433,6 +437,12 @@ func (a *app) trainCommand() *cobra.Command {
 			return a.serviceSend(cmd, "POST", svcProjectPath("/training/"+args[0]+"/cancel"), map[string]any{})
 		},
 	})
+	group.AddCommand(&cobra.Command{
+		Use: "collect JOB", Short: "Register outputs and ingest metrics from a finished training attempt", Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.serviceSend(cmd, "POST", svcProjectPath("/training/"+url.PathEscape(args[0])+"/collect"), nil)
+		},
+	})
 	checkpoint := &cobra.Command{Use: "checkpoint", Short: "Manage training checkpoints"}
 	checkpoint.AddCommand(&cobra.Command{
 		Use: "list JOB", Short: "List checkpoints for a training job", Args: usageArgs(cobra.ExactArgs(1)),
@@ -440,7 +450,7 @@ func (a *app) trainCommand() *cobra.Command {
 			return a.serviceSend(cmd, "GET", svcProjectPath("/training/"+args[0]+"/checkpoints"), nil)
 		},
 	})
-	checkpoint.AddCommand(&cobra.Command{
+	createCheckpoint := &cobra.Command{
 		Use: "create JOB --artifact ARTIFACT_ID --step STEP [--metrics JSON]", Short: "Create a checkpoint from a training job", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			artifact, _ := cmd.Flags().GetString("artifact")
@@ -458,10 +468,14 @@ func (a *app) trainCommand() *cobra.Command {
 			body := map[string]any{"artifact_id": artifact, "step": step, "metrics": metricsMap}
 			return a.serviceSend(cmd, "POST", svcProjectPath("/training/"+args[0]+"/checkpoints"), body)
 		},
-	})
+	}
+	createCheckpoint.Flags().String("artifact", "", "Checkpoint artifact ID")
+	createCheckpoint.Flags().Int("step", 0, "Completed training step")
+	createCheckpoint.Flags().String("metrics", "", "JSON object of named metric values")
+	checkpoint.AddCommand(createCheckpoint)
 	group.AddCommand(checkpoint)
-	group.AddCommand(&cobra.Command{
-		Use: "resume JOB --checkpoint CHECKPOINT_ID --name NAME", Short: "Validate checkpoint ownership (resume execution unavailable)", Args: usageArgs(cobra.ExactArgs(1)),
+	resume := &cobra.Command{
+		Use: "resume JOB --checkpoint CHECKPOINT_ID --name NAME", Short: "Resume a training workload from a verified checkpoint", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			checkpointID, _ := cmd.Flags().GetString("checkpoint")
 			name, _ := cmd.Flags().GetString("name")
@@ -471,7 +485,10 @@ func (a *app) trainCommand() *cobra.Command {
 			body := map[string]any{"checkpoint_id": checkpointID, "name": name}
 			return a.serviceSend(cmd, "POST", svcProjectPath("/training/"+args[0]+"/resume"), body)
 		},
-	})
+	}
+	resume.Flags().String("checkpoint", "", "Registered checkpoint ID")
+	resume.Flags().String("name", "", "Name for the resumed training job")
+	group.AddCommand(resume)
 	model := &cobra.Command{Use: "model", Short: "Registered model artifacts"}
 	model.AddCommand(&cobra.Command{
 		Use: "list", Short: "List models", Args: usageArgs(cobra.NoArgs),
@@ -479,6 +496,24 @@ func (a *app) trainCommand() *cobra.Command {
 			return a.serviceSend(cmd, "GET", svcProjectPath("/models"), nil)
 		},
 	})
+	register := &cobra.Command{
+		Use: "register NAME --artifact ARTIFACT_ID", Short: "Register a verified project model artifact", Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			artifact, _ := cmd.Flags().GetString("artifact")
+			format, _ := cmd.Flags().GetString("format")
+			sourceTraining, _ := cmd.Flags().GetString("training")
+			if artifact == "" {
+				return failure(2, "usage", "--artifact is required")
+			}
+			return a.serviceSend(cmd, "POST", svcProjectPath("/models"), map[string]string{
+				"name": args[0], "artifact_id": artifact, "format": format, "source_training": sourceTraining,
+			})
+		},
+	}
+	register.Flags().String("artifact", "", "Verified model artifact ID")
+	register.Flags().String("format", "", "Model format, such as linear-json")
+	register.Flags().String("training", "", "Optional source training job ID")
+	model.AddCommand(register)
 	model.AddCommand(&cobra.Command{
 		Use: "inspect MODEL", Short: "Show a model", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -500,20 +535,16 @@ func (a *app) inferCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
 			runtimeKind, _ := cmd.Flags().GetString("runtime")
-			image, _ := cmd.Flags().GetString("image")
 			model, _ := cmd.Flags().GetString("model")
-			upstream, _ := cmd.Flags().GetString("upstream")
-			if runtimeKind == "" || image == "" {
-				return failure(2, "usage", "--runtime and --image are required")
+			if runtimeKind != "linear-json" || model == "" {
+				return failure(2, "usage", "linear-json is the supported runtime and requires --model")
 			}
-			body := map[string]any{"name": name, "runtime": runtimeKind, "image": image, "model_id": model, "upstream_url": upstream}
+			body := map[string]string{"name": name, "runtime": runtimeKind, "model_id": model}
 			return a.serviceSend(cmd, "POST", svcProjectPath("/inference"), body)
 		},
 	}
-	inferDeploy.Flags().String("runtime", "", "ollama, llamacpp, vllm, openai-compatible or proxy")
-	inferDeploy.Flags().String("image", "", "Runtime server image")
+	inferDeploy.Flags().String("runtime", "linear-json", "Inference runtime (linear-json)")
 	inferDeploy.Flags().String("model", "", "Registered model ID")
-	inferDeploy.Flags().String("upstream", "", "Upstream endpoint for the proxy runtime")
 	group.AddCommand(inferDeploy)
 	group.AddCommand(&cobra.Command{
 		Use: "list", Short: "List inference services", Args: usageArgs(cobra.NoArgs),
@@ -528,13 +559,13 @@ func (a *app) inferCommand() *cobra.Command {
 		},
 	})
 	group.AddCommand(&cobra.Command{
-		Use: "endpoint SERVICE", Short: "Request the service root through the authenticated proxy", Args: usageArgs(cobra.ExactArgs(1)),
+		Use: "endpoint SERVICE", Short: "Check inference readiness", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return a.serviceSend(cmd, "GET", svcProjectPath("/inference/"+args[0]+"/proxy"), nil)
+			return a.serviceSend(cmd, "GET", svcProjectPath("/inference/"+args[0]+"/proxy/health"), nil)
 		},
 	})
-	group.AddCommand(&cobra.Command{
-		Use:   "request SERVICE --method GET --path /v1/models [--data JSON]",
+	inferenceRequest := &cobra.Command{
+		Use:   "request SERVICE --method POST --path /predict --data JSON",
 		Short: "Send an authenticated request through the service proxy",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -562,7 +593,11 @@ func (a *app) inferCommand() *cobra.Command {
 			}
 			return printJSON(cmd.OutOrStdout(), result, a.cloud.JSON)
 		},
-	})
+	}
+	inferenceRequest.Flags().String("method", "GET", "HTTP method (GET or POST)")
+	inferenceRequest.Flags().String("path", "", "Absolute service-relative path")
+	inferenceRequest.Flags().String("data", "", "JSON request body")
+	group.AddCommand(inferenceRequest)
 	group.AddCommand(&cobra.Command{
 		Use: "stop SERVICE", Short: "Stop an inference service", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -570,10 +605,10 @@ func (a *app) inferCommand() *cobra.Command {
 		},
 	})
 	group.AddCommand(&cobra.Command{
-		Use: "restart SERVICE", Short: "Restart re-releases the same workload; use stop then deploy",
-		Args: usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return failure(4, "not_implemented", "inference restart reuses stop and a fresh deploy")
+		Use: "restart SERVICE", Short: "Verify and restart a linear-json service",
+		Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.serviceSend(cmd, "POST", svcProjectPath("/inference/"+args[0]+"/restart"), map[string]any{})
 		},
 	})
 	return group

@@ -373,6 +373,10 @@ paths:
                 image: { type: string }
                 args: { type: array, items: { type: string } }
                 dataset_artifact: { type: string, description: mounted read-only at /kamui/dataset }
+                checkpoint_resume:
+                  type: boolean
+                  default: false
+                  description: The image understands KAMUI_CHECKPOINT_PATH and KAMUI_CHECKPOINT_STEP when continuing from a checkpoint.
                 placement: { type: string }
                 worker_id: { type: string }
                 timeout_seconds: { type: integer }
@@ -392,11 +396,24 @@ paths:
     post:
       operationId: collectTrainingOutputs
       description: >-
-        Collects declared outputs from a finished local attempt and ingests
-        observed metrics from /out/metrics.jsonl. Remote-worker output
-        registration is PARTIAL in this checkpoint.
+        Returns project-scoped artifacts from a finished attempt. Local outputs
+        are collected through the executor. Remote workers register declared files
+        before reporting exit. Metrics from /out/metrics.jsonl are ingested once per artifact.
       responses:
-        '200': { description: Metrics ingested }
+        '200':
+          description: Output metadata and observed metrics count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outputs, missing_outputs, ingested_metrics, metric_lines, collector]
+                properties:
+                  outputs: { type: object, additionalProperties: { $ref: '#/components/schemas/Artifact' } }
+                  missing_outputs: { type: array, items: { type: string } }
+                  ingested_metrics: { type: integer }
+                  metric_lines: { type: integer }
+                  collector: { type: string }
+        '409': { description: Workload has not finished }
         default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/training/{trn}/checkpoints:
     parameters:
@@ -430,7 +447,10 @@ paths:
       - { name: trn, in: path, required: true, schema: { type: string } }
     post:
       operationId: resumeFromCheckpoint
-      description: Validates the project, training job and checkpoint association. Execution remains unavailable.
+      description: >-
+        Schedules a new job with the original training command and an integrity-verified
+        checkpoint mounted read-only at /kamui/checkpoint. KAMUI_CHECKPOINT_PATH gives
+        the image that path and KAMUI_CHECKPOINT_STEP gives the completed step.
       requestBody:
         required: true
         content:
@@ -442,8 +462,35 @@ paths:
                 checkpoint_id: { type: string }
                 name: { type: string }
       responses:
+        '202': { description: Resumed training job scheduled }
         '404': { description: Checkpoint does not belong to the selected training job and project }
-        '501': { description: Checkpoint execution is unavailable }
+        '501': { description: The source training job did not opt in to the checkpoint resume contract }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/projects/{id}/models:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: registerModel
+      description: Registers a project model version from a verified artifact of kind model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, artifact_id]
+              properties:
+                name: { type: string }
+                artifact_id: { type: string }
+                format: { type: string, example: linear-json }
+                source_training: { type: string }
+      responses:
+        '201': { description: Registered model including the verified size and checksum }
+        default: { $ref: '#/components/responses/Error' }
+    get:
+      operationId: listModels
+      responses:
+        '200': { description: Registered project models }
         default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/inference:
     parameters:
@@ -456,20 +503,30 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, runtime, image]
+              required: [name, runtime, model_id]
+              description: The linear-json CPU runtime serves a registered linear-json model on the coordinator.
               properties:
                 name: { type: string }
-                runtime: { type: string, enum: [ollama, llamacpp, vllm, openai-compatible, proxy] }
-                image: { type: string }
+                runtime: { type: string, enum: [linear-json] }
                 model_id: { type: string }
-                upstream_url: { type: string }
       responses:
-        '201': { description: Scheduled }
+        '201': { description: Model verified and service available }
         default: { $ref: '#/components/responses/Error' }
     get:
       operationId: listInferServices
       responses:
         '200': { description: Inference services }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/projects/{id}/inference/{svc}/restart:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: svc, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restartLinearInference
+      description: Verifies the registered artifact and enables the linear-json service. Requires project workload write permission.
+      responses:
+        '202': { description: Service enabled }
+        '503': { description: Model unavailable }
         default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/inference/{svc}/proxy/{path}:
     parameters:
@@ -482,7 +539,7 @@ paths:
         schema: { type: string }
     get:
       operationId: getInferenceUpstream
-      description: Requires project workload read permission and a live, fenced service assignment.
+      description: Requires project workload read permission. Worker runtimes use their live fenced assignment. For linear-json, GET /proxy/health verifies the active model artifact.
       responses:
         '200': { description: Upstream response }
         '502': { description: Upstream transport failed }
@@ -490,7 +547,11 @@ paths:
         default: { $ref: '#/components/responses/Error' }
     post:
       operationId: postInferenceUpstream
-      description: Forwards the request body and streams the upstream response through the authenticated proxy.
+      description: >-
+        Worker runtimes forward the body through the authenticated proxy.
+        POST /proxy/predict for linear-json evaluates a registered model with
+        weights and bias. Send a JSON features array with the same dimension as
+        the weights. The response contains a numeric prediction.
       responses:
         '200': { description: Upstream response }
         '502': { description: Upstream transport failed }

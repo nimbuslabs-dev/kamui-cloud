@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"time"
 )
@@ -46,7 +47,8 @@ type Engine struct {
 	Volumes VolumeDirectory
 	// EnvResolver expands `secret:NAME` environment references at container
 	// create time. nil keeps environment entries as-is.
-	EnvResolver func(ctx context.Context, projectID string, env map[string]string) (map[string]string, error)
+	EnvResolver  func(ctx context.Context, projectID string, env map[string]string) (map[string]string, error)
+	OpenArtifact func(ctx context.Context, projectID, id string) (io.ReadCloser, int64, string, error)
 	// RouteRevoker drops service routes for terminal workloads. nil keeps
 	// routes until their TTL expires.
 	RouteRevoker func(ctx context.Context, workloadID string)
@@ -770,15 +772,19 @@ func (e *Engine) advance(ctx context.Context, w Workload, worker Worker, reserve
 				}
 				env = resolved
 			}
-			err := e.Executor.Create(ctx, ref, ContainerSpec{
-				Image: w.Submission.Image, Args: w.Submission.Args, CPUMillis: r.CPUMillis, MemoryBytes: r.MemoryBytes,
-				Env: env, Outputs: w.Submission.Outputs, Volumes: bindings, ProjectID: w.ProjectID,
-				Network:   networkName,
-				RunAsUser: w.Submission.ManagedInfraUser(), ExtraTmpfs: w.Submission.ExtraTmpfs,
-				CapAdd: w.Submission.ManagedCaps,
-			})
+			err := e.stageArtifactInputs(ctx, w, ref)
+			if err == nil {
+				err = e.Executor.Create(ctx, ref, ContainerSpec{
+					Image: w.Submission.Image, Args: w.Submission.Args, CPUMillis: r.CPUMillis, MemoryBytes: r.MemoryBytes,
+					Env: env, Outputs: w.Submission.Outputs, Volumes: bindings, ProjectID: w.ProjectID,
+					Artifacts: w.Submission.Artifacts,
+					Network:   networkName,
+					RunAsUser: w.Submission.ManagedInfraUser(), ExtraTmpfs: w.Submission.ExtraTmpfs,
+					CapAdd: w.Submission.ManagedCaps,
+				})
+			}
 			if errors.Is(err, ErrInvalidContainer) {
-				return e.finish(ctx, w, Failed, err.Error(), nil, "", false, false)
+				return e.finish(ctx, w, Failed, err.Error(), nil, "", len(w.Submission.Artifacts) != 0, false)
 			}
 			return err
 		}

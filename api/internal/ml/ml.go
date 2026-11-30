@@ -1,7 +1,7 @@
 // Package ml implements Kamui Train and Kamui Infer on the shared scheduler:
 // training jobs execute as real workloads with dataset artifacts and output
 // collection, metrics come only from the training process, and inference
-// services are OpenAI-compatible proxies over replaceable runtimes.
+// evaluates verified model artifacts.
 package ml
 
 import (
@@ -11,8 +11,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"io"
+	"maps"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,58 +80,77 @@ func scanTraining(row interface{ Scan(...any) error }) (TrainingJob, error) {
 	return j, nil
 }
 
-// SubmitTraining creates the training job and schedules its workload through
-// the shared engine. GPU requests flow through the normal eligibility filter,
-// so hosts without compatible GPUs queue the workload with an explanation.
-func (s *TrainStore) SubmitTraining(ctx context.Context, projectID, name, image string, args []string, imageDigest string, resources core.Resources, datasetArtifact string, modelArtifact string, resumeFrom string, placement, workerID string, env map[string]string, timeoutSeconds, maxRetries int, actor string) (TrainingJob, error) {
-	if !nameRe.MatchString(name) {
-		return TrainingJob{}, fmt.Errorf("%w: training names must be lowercase letters, digits and dashes", ErrBadInput)
+const checkpointInputPath = "/kamui/checkpoint"
+
+var pinnedTrainingImage = regexp.MustCompile(`^.+@sha256:[0-9a-f]{64}$`)
+
+type TrainingInput struct {
+	Name             string            `json:"name"`
+	Image            string            `json:"image"`
+	ImageDigest      string            `json:"image_digest,omitempty"`
+	Args             []string          `json:"args,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	Resources        core.Resources    `json:"resources"`
+	DatasetArtifact  string            `json:"dataset_artifact,omitempty"`
+	CheckpointResume bool              `json:"checkpoint_resume,omitempty"`
+	Placement        string            `json:"placement,omitempty"`
+	WorkerID         string            `json:"worker_id,omitempty"`
+	TimeoutSeconds   int               `json:"timeout_seconds,omitempty"`
+	MaxRetries       *int              `json:"max_retries,omitempty"`
+}
+
+func (s *TrainStore) SubmitTraining(ctx context.Context, projectID string, input TrainingInput, actor string) (TrainingJob, error) {
+	job := TrainingJob{ProjectID: projectID, Name: input.Name, DatasetArtifact: input.DatasetArtifact, CreatedBy: actor}
+	spec := core.Submission{
+		Service: "train", Kind: "job", Image: input.Image, ImageDigest: input.ImageDigest,
+		Args: input.Args, Env: input.Env, Resources: input.Resources,
+		Outputs:   []string{"/out/model", "/out/checkpoint", "/out/checkpoints", "/out/metrics.jsonl"},
+		Placement: input.Placement, WorkerID: input.WorkerID,
 	}
-	var datasetMount []core.ArtifactMount
-	if datasetArtifact != "" {
-		if !strings.HasPrefix(datasetArtifact, "art-") {
-			return TrainingJob{}, fmt.Errorf("%w: dataset_artifact must reference a project artifact", ErrBadInput)
+	if input.DatasetArtifact != "" {
+		if _, err := s.verifiedArtifact(ctx, projectID, input.DatasetArtifact, ""); err != nil {
+			return TrainingJob{}, err
 		}
-		datasetMount = append(datasetMount, core.ArtifactMount{ArtifactID: datasetArtifact, Path: "/kamui/dataset"})
+		spec.Artifacts = append(spec.Artifacts, core.ArtifactMount{ArtifactID: input.DatasetArtifact, Path: "/kamui/dataset"})
 	}
-	submission := core.Submission{
-		Service:     "train",
-		Kind:        "job",
-		Image:       image,
-		ImageDigest: imageDigest,
-		Args:        args,
-		Env:         env,
-		Resources:   resources,
-		Artifacts:   datasetMount,
-		Outputs:     []string{"/out/model", "/out/checkpoints", "/out/metrics.jsonl"},
-		Placement:   placement,
-		WorkerID:    workerID,
+	if input.CheckpointResume {
+		if !pinnedTrainingImage.MatchString(input.Image) {
+			return TrainingJob{}, fmt.Errorf("%w: resumable training requires an image pinned by repository digest", ErrBadInput)
+		}
+		job.CheckpointPath = checkpointInputPath
 	}
-	if timeoutSeconds > 0 {
-		submission.Policy.TimeoutSeconds = timeoutSeconds
+	spec.Policy.TimeoutSeconds = input.TimeoutSeconds
+	if input.MaxRetries != nil {
+		spec.Policy.MaxRetries = *input.MaxRetries
 	}
-	if maxRetries >= 0 {
-		submission.Policy.MaxRetries = maxRetries
+	return s.submitTraining(ctx, job, spec)
+}
+
+func (s *TrainStore) submitTraining(ctx context.Context, job TrainingJob, spec core.Submission) (TrainingJob, error) {
+	if !nameRe.MatchString(job.Name) || job.ProjectID == "" {
+		return TrainingJob{}, ErrBadInput
 	}
-	submission.SetScope(projectID, actor)
-	if err := submission.Normalize(); err != nil {
+	spec.SetScope(job.ProjectID, job.CreatedBy)
+	if err := spec.Normalize(); err != nil {
 		return TrainingJob{}, fmt.Errorf("%w: %v", ErrBadInput, err)
 	}
-	workload, _, err := s.core.SubmitForProjectAs(ctx, projectID, actor, submission, "train:"+name+":"+fmt.Sprint(time.Now().UnixNano()))
+	key := "train:" + uuid.NewString()
+	_, _, err := s.core.SubmitForProjectWith(ctx, job.ProjectID, job.CreatedBy, spec, key, func(tx *sql.Tx, workload core.Workload) error {
+		job.ID = "trn-" + strings.TrimPrefix(workload.ID, "wl-")
+		job.WorkloadID = workload.ID
+		job.State = "queued"
+		job.CreatedAt, job.UpdatedAt = workload.CreatedAt, workload.CreatedAt
+		_, err := tx.ExecContext(ctx, `INSERT INTO training_jobs(
+			id,project_id,name,workload_id,dataset_artifact,model_artifact,state,created_by,created_at,updated_at,
+			checkpoint_artifact,checkpoint_step,resume_from,checkpoint_path) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			job.ID, job.ProjectID, job.Name, job.WorkloadID, job.DatasetArtifact, job.ModelArtifact, job.State, job.CreatedBy,
+			job.CreatedAt.UnixNano(), job.UpdatedAt.UnixNano(), job.CheckpointArtifact, job.CheckpointStep, job.ResumeFrom, job.CheckpointPath)
+		return err
+	})
 	if err != nil {
-		if errors.Is(err, core.ErrConflict) {
-			return TrainingJob{}, fmt.Errorf("%w: an identical training submission is already running", ErrConflict)
-		}
 		return TrainingJob{}, err
 	}
-	now := time.Now().UTC().UnixNano()
-	id := "trn-" + strings.TrimPrefix(workload.ID, "wl-")
-	if _, err := s.db.ExecContext(ctx,
-		"INSERT INTO training_jobs(id,project_id,name,workload_id,dataset_artifact,model_artifact,resume_from,state,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?, 'running',?,?,?)",
-		id, projectID, name, workload.ID, datasetArtifact, modelArtifact, resumeFrom, actor, now, now); err != nil {
-		return TrainingJob{}, err
-	}
-	return s.GetTraining(ctx, projectID, id)
+	return job, nil
 }
 
 func (s *TrainStore) GetTraining(ctx context.Context, projectID, id string) (TrainingJob, error) {
@@ -168,7 +189,7 @@ func (s *TrainStore) SyncTrainingState(ctx context.Context, job *TrainingJob) {
 		return
 	}
 	states := map[core.State]string{
-		core.Running: "running", core.Starting: "running", core.Assigned: "queued",
+		core.Running: "running", core.Starting: "starting", core.Assigned: "queued",
 		core.Queued: "queued", core.Pending: "queued", core.Succeeded: "succeeded",
 		core.Failed: "failed", core.Cancelled: "cancelled", core.Stopped: "cancelled",
 		core.Stopping: "running", core.Unhealthy: "running",
@@ -188,16 +209,36 @@ func (s *TrainStore) SyncTrainingState(ctx context.Context, job *TrainingJob) {
 // IngestMetrics records metric lines observed from the training process.
 // The parser accepts JSON lines like {"step": 10, "loss": 0.42, "metric": "loss"};
 // values are never synthesized.
-func (s *TrainStore) IngestMetrics(ctx context.Context, trainingID, blobPath string) (int, error) {
-	file, err := os.Open(blobPath)
+func (s *TrainStore) IngestMetrics(ctx context.Context, trainingID, artifactID string, body io.Reader) (int, int, error) {
+	const maxMetricsBytes = 8 << 20
+	const maxMetricLines = 10000
+	input := &io.LimitedReader{R: body, N: maxMetricsBytes + 1}
+	scanner := bufio.NewScanner(input)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	count := 0
+	defer tx.Rollback()
+	record, err := tx.ExecContext(ctx, `INSERT INTO training_metric_imports(training_id,artifact_id) VALUES(?,?) ON CONFLICT DO NOTHING`, trainingID, artifactID)
+	if err != nil {
+		return 0, 0, err
+	}
+	inserted, err := record.RowsAffected()
+	if err != nil {
+		return 0, 0, err
+	}
+	if inserted == 0 {
+		var count int
+		err := tx.QueryRowContext(ctx, "SELECT lines FROM training_metric_imports WHERE training_id=? AND artifact_id=?", trainingID, artifactID).Scan(&count)
+		return 0, count, err
+	}
+	count, lines := 0, 0
 	now := time.Now().UTC().UnixNano()
 	for scanner.Scan() {
+		lines++
+		if lines > maxMetricLines || input.N == 0 {
+			return 0, 0, fmt.Errorf("%w: training metrics exceed the ingestion limit", ErrBadInput)
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
@@ -229,15 +270,20 @@ func (s *TrainStore) IngestMetrics(ctx context.Context, trainingID, blobPath str
 			if entry.StepAlt != nil && step == 0 {
 				step = *entry.StepAlt
 			}
-			if _, err := s.db.ExecContext(ctx,
-				"INSERT INTO training_metrics(training_id,step,metric,value,at) VALUES(?,?,?,?,?)",
+			if _, err := tx.ExecContext(ctx, "INSERT INTO training_metrics(training_id,step,metric,value,at) VALUES(?,?,?,?,?)",
 				trainingID, step, pair.name, *pair.value, now); err != nil {
-				return count, err
+				return 0, 0, err
 			}
 			count++
 		}
 	}
-	return count, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return 0, 0, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE training_metric_imports SET lines=? WHERE training_id=? AND artifact_id=?", lines, trainingID, artifactID); err != nil {
+		return 0, 0, err
+	}
+	return count, lines, tx.Commit()
 }
 
 func (s *TrainStore) ListMetrics(ctx context.Context, trainingID string, limit int) ([]map[string]any, error) {
@@ -289,7 +335,7 @@ func (s *TrainStore) verifiedArtifact(ctx context.Context, projectID, id, kind s
 	if err != nil {
 		return runtime.Artifact{}, err
 	}
-	if item.Kind != kind || item.SizeBytes <= 0 {
+	if (kind != "" && item.Kind != kind) || item.SizeBytes <= 0 {
 		return runtime.Artifact{}, fmt.Errorf("%w: a nonempty %s artifact is required", ErrBadInput, kind)
 	}
 	if err := s.artifacts.VerifyChecksum(ctx, item); err != nil {
@@ -463,8 +509,8 @@ func (s *TrainStore) ListCheckpoints(ctx context.Context, projectID, trainingID 
 	return items, rows.Err()
 }
 
-// ResumeFromCheckpoint validates the requested relationship before refusing
-// execution until the training image can explicitly opt into checkpoint input.
+// ResumeFromCheckpoint submits the original training command with a read-only
+// checkpoint and explicit resume environment. The image owns its checkpoint format.
 func (s *TrainStore) ResumeFromCheckpoint(ctx context.Context, projectID, trainingID, name, checkpointID string, actor string) (TrainingJob, error) {
 	if !nameRe.MatchString(name) {
 		return TrainingJob{}, ErrBadInput
@@ -476,18 +522,55 @@ func (s *TrainStore) ResumeFromCheckpoint(ctx context.Context, projectID, traini
 	if _, err := s.verifiedArtifact(ctx, projectID, checkpoint.ArtifactID, "checkpoint"); err != nil {
 		return TrainingJob{}, err
 	}
-	return TrainingJob{}, ErrResumeUnsupported
+	source, err := s.GetTraining(ctx, projectID, trainingID)
+	if err != nil {
+		return TrainingJob{}, err
+	}
+	if source.CheckpointPath != checkpointInputPath || source.WorkloadID == "" {
+		return TrainingJob{}, ErrResumeUnsupported
+	}
+	workload, err := s.core.Get(ctx, source.WorkloadID)
+	if err != nil {
+		return TrainingJob{}, err
+	}
+	if workload.ProjectID != projectID || workload.Submission.Service != "train" || workload.Submission.Kind != "job" {
+		return TrainingJob{}, ErrNotFound
+	}
+	if !pinnedTrainingImage.MatchString(workload.Submission.Image) {
+		return TrainingJob{}, ErrResumeUnsupported
+	}
+	spec := workload.Submission
+	inputs := make([]core.ArtifactMount, 0, len(spec.Artifacts)+1)
+	for _, mount := range spec.Artifacts {
+		if mount.Path != checkpointInputPath {
+			inputs = append(inputs, mount)
+		}
+	}
+	spec.Artifacts = append(inputs, core.ArtifactMount{ArtifactID: checkpoint.ArtifactID, Path: checkpointInputPath})
+	spec.Env = maps.Clone(spec.Env)
+	if spec.Env == nil {
+		spec.Env = make(map[string]string)
+	}
+	spec.Env["KAMUI_CHECKPOINT_PATH"] = checkpointInputPath
+	spec.Env["KAMUI_CHECKPOINT_STEP"] = strconv.Itoa(checkpoint.Step)
+	return s.submitTraining(ctx, TrainingJob{
+		ProjectID: projectID, Name: name, CreatedBy: actor, DatasetArtifact: source.DatasetArtifact,
+		ModelArtifact: source.ModelArtifact, CheckpointArtifact: checkpoint.ArtifactID,
+		CheckpointStep: checkpoint.Step, ResumeFrom: checkpoint.ID, CheckpointPath: checkpointInputPath,
+	}, spec)
 }
 
 // --- Infer --------------------------------------------------------------------
 
 type InferStore struct {
-	db   *sql.DB
-	core *core.Store
+	db          *sql.DB
+	core        *core.Store
+	artifacts   *runtime.Store
+	linearSlots chan struct{}
 }
 
-func NewInferStore(db *sql.DB, coreStore *core.Store) *InferStore {
-	return &InferStore{db: db, core: coreStore}
+func NewInferStore(db *sql.DB, coreStore *core.Store, artifacts *runtime.Store) *InferStore {
+	return &InferStore{db: db, core: coreStore, artifacts: artifacts, linearSlots: make(chan struct{}, 8)}
 }
 
 type InferService struct {
@@ -518,47 +601,20 @@ func scanInfer(row interface{ Scan(...any) error }) (InferService, error) {
 	return svc, nil
 }
 
-// CreateInferService schedules the model server. Runtime detection is the
-// caller's job: the coordinator records the resolved runtime and upstream.
+// CreateInferService verifies a coordinator model before publishing a service.
 func (s *InferStore) CreateInferService(ctx context.Context, projectID, name, modelID, runtimeKind, upstreamURL, image string, imageDigest string, resources core.Resources, actor string) (InferService, error) {
 	if !nameRe.MatchString(name) {
 		return InferService{}, fmt.Errorf("%w: service names must be lowercase letters, digits and dashes", ErrBadInput)
 	}
-	switch runtimeKind {
-	case "ollama", "llamacpp", "vllm", "openai-compatible", "proxy":
-	default:
-		return InferService{}, fmt.Errorf("%w: runtime must be ollama, llamacpp, vllm, openai-compatible or proxy", ErrBadInput)
-	}
-	submission := core.Submission{
-		Service:     "infer",
-		Kind:        "service",
-		Image:       image,
-		ImageDigest: imageDigest,
-		Network:     "private",
-		Resources:   resources,
-		// The health path is runtime specific; the caller supplies readiness
-		// through the envelope when the runtime supports it.
-		HealthCheck: &core.HealthCheck{Kind: "http", Port: 8080, Path: "/health"},
-	}
-	submission.SetScope(projectID, actor)
-	if err := submission.Normalize(); err != nil {
-		return InferService{}, fmt.Errorf("%w: %v", ErrBadInput, err)
-	}
-	workload, _, err := s.core.SubmitForProjectAs(ctx, projectID, actor, submission, "infer:"+name)
-	if err != nil {
-		if errors.Is(err, core.ErrConflict) {
-			return InferService{}, fmt.Errorf("%w: an inference service with this name already exists", ErrConflict)
+	if runtimeKind == LinearRuntime {
+		if modelID == "" || upstreamURL != "" || image != "" || imageDigest != "" ||
+			resources.CPUMillis != 0 || resources.MemoryBytes != 0 || resources.StorageBytes != 0 ||
+			resources.OS != "" || resources.Arch != "" || resources.GPUCount != 0 || len(resources.GPUCapabilities) != 0 {
+			return InferService{}, fmt.Errorf("%w: linear-json requires a model_id and runs on the coordinator", ErrBadInput)
 		}
-		return InferService{}, err
+		return s.createLinearInferService(ctx, projectID, name, modelID, actor)
 	}
-	now := time.Now().UTC().UnixNano()
-	id := "inf-" + strings.TrimPrefix(workload.ID, "wl-")
-	if _, err := s.db.ExecContext(ctx,
-		"INSERT INTO infer_services(id,project_id,name,model_id,runtime,upstream_url,workload_id,state,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'running',?,?,?)",
-		id, projectID, name, modelID, runtimeKind, upstreamURL, workload.ID, actor, now, now); err != nil {
-		return InferService{}, err
-	}
-	return s.GetInferService(ctx, projectID, id)
+	return InferService{}, fmt.Errorf("%w: new inference services require the linear-json runtime", ErrBadInput)
 }
 
 func (s *InferStore) GetInferService(ctx context.Context, projectID, id string) (InferService, error) {
@@ -590,6 +646,11 @@ func (s *InferStore) ListInferServices(ctx context.Context, projectID string) ([
 func (s *InferStore) StopInferService(ctx context.Context, projectID, id string) error {
 	svc, err := s.GetInferService(ctx, projectID, id)
 	if err != nil {
+		return err
+	}
+	if svc.Runtime == LinearRuntime {
+		_, err := s.db.ExecContext(ctx, "UPDATE infer_services SET state='stopped', updated_at=? WHERE id=? AND project_id=? AND state='running'",
+			time.Now().UTC().UnixNano(), id, projectID)
 		return err
 	}
 	for {

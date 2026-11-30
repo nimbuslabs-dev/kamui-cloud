@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,58 @@ func BridgeHandler(executor Executor) http.Handler {
 	mux := http.NewServeMux()
 	if volumeBackend, ok := executor.(bridgeVolumeBackend); ok {
 		registerVolumeBridge(mux, volumeBackend)
+	}
+	if stager, ok := executor.(ArtifactStager); ok {
+		mux.HandleFunc("POST /internal/core/docker/staging/artifact", func(w http.ResponseWriter, r *http.Request) {
+			values := r.URL.Query()
+			attempt, err := strconv.Atoi(values.Get("attempt"))
+			if err != nil || attempt < 1 || r.ContentLength < 0 || r.ContentLength > maxArtifactInput {
+				apierr.WriteError(w, http.StatusUnprocessableEntity, "invalid_container", "invalid artifact staging request")
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			defer cancel()
+			ref := ExecutionRef{WorkloadID: values.Get("workload"), Attempt: attempt}
+			err = stager.StageArtifact(ctx, ref, values.Get("artifact"), r.ContentLength, r.Header.Get("X-Checksum-Sha256"), http.MaxBytesReader(w, r.Body, maxArtifactInput))
+			switch {
+			case errors.Is(err, ErrInvalidContainer):
+				apierr.WriteError(w, http.StatusUnprocessableEntity, "invalid_container", err.Error())
+			case err != nil:
+				slog.Warn("stage artifact on the Docker Engine", "workload_id", ref.WorkloadID, "error", err)
+				apierr.WriteError(w, http.StatusServiceUnavailable, "runtime_unavailable", "artifact staging failed")
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
+		})
+	}
+	if collector, ok := executor.(OutputCollector); ok {
+		mux.HandleFunc("GET /internal/core/docker/staging/output", func(w http.ResponseWriter, r *http.Request) {
+			values := r.URL.Query()
+			attempt, err := strconv.Atoi(values.Get("attempt"))
+			if err != nil || attempt < 1 {
+				http.Error(w, "invalid output attempt", http.StatusBadRequest)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), volumeTransferTimeout)
+			defer cancel()
+			ref := ExecutionRef{WorkloadID: values.Get("workload"), Attempt: attempt}
+			started := false
+			err = collector.StreamOutput(ctx, ref, values.Get("path"), func(size int64, body io.Reader) error {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+				w.WriteHeader(http.StatusOK)
+				started = true
+				_, err := io.CopyN(w, body, size)
+				return err
+			})
+			if err != nil && !started {
+				if errors.Is(err, ErrOutputNotFound) {
+					http.NotFound(w, r)
+				} else {
+					http.Error(w, "output staging unavailable", http.StatusServiceUnavailable)
+				}
+			}
+		})
 	}
 	mux.HandleFunc("POST /internal/core/docker/{operation}", func(w http.ResponseWriter, r *http.Request) {
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
@@ -136,6 +189,57 @@ func (b *Bridge) Capacity(ctx context.Context) (DockerCapacity, error) {
 
 func (b *Bridge) Create(ctx context.Context, ref ExecutionRef, spec ContainerSpec) error {
 	return b.call(ctx, "create", bridgeInput{Ref: ref, Spec: spec}, &struct{}{})
+}
+
+func (b *Bridge) StageArtifact(ctx context.Context, ref ExecutionRef, id string, size int64, checksum string, body io.Reader) error {
+	values := url.Values{"workload": {ref.WorkloadID}, "attempt": {strconv.Itoa(ref.Attempt)}, "artifact": {id}}
+	if size == 0 {
+		body = http.NoBody
+	} else {
+		body = io.LimitReader(body, size)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.baseURL+"/internal/core/docker/staging/artifact?"+values.Encode(), body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	req.Header.Set("Authorization", "Bearer "+b.token)
+	req.Header.Set("X-Checksum-Sha256", checksum)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		return fmt.Errorf("%w: Docker bridge rejected staged artifact", ErrInvalidContainer)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("Docker bridge artifact staging returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (b *Bridge) StreamOutput(ctx context.Context, ref ExecutionRef, path string, consume func(int64, io.Reader) error) error {
+	values := url.Values{"workload": {ref.WorkloadID}, "attempt": {strconv.Itoa(ref.Attempt)}, "path": {path}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.baseURL+"/internal/core/docker/staging/output?"+values.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.token)
+	cli := *b.client
+	cli.Timeout = volumeTransferTimeout
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrOutputNotFound
+	}
+	if resp.StatusCode != http.StatusOK || resp.ContentLength < 0 || resp.ContentLength > maxArtifactInput {
+		return fmt.Errorf("Docker bridge output staging returned HTTP %d or an invalid length", resp.StatusCode)
+	}
+	return consume(resp.ContentLength, resp.Body)
 }
 
 func (b *Bridge) Start(ctx context.Context, ref ExecutionRef) error {

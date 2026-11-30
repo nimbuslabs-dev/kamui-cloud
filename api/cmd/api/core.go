@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,6 +95,20 @@ func openCore(ctx context.Context, cfg *config.Config) (*core.Engine, *identity.
 	}
 	runtimeStore := runtime.NewStore(store.DB(), cfg.Token, storageRoot)
 	engine.Volumes = runtimeStore
+	engine.OpenArtifact = func(ctx context.Context, projectID, id string) (io.ReadCloser, int64, string, error) {
+		item, err := runtimeStore.GetArtifact(ctx, projectID, id)
+		if err != nil {
+			if errors.Is(err, runtime.ErrNotFound) {
+				err = fmt.Errorf("%w: artifact is unavailable in the workload project", core.ErrInvalidContainer)
+			}
+			return nil, 0, "", err
+		}
+		body, size, err := runtimeStore.OpenArtifact(ctx, item)
+		if errors.Is(err, runtime.ErrNotFound) || errors.Is(err, runtime.ErrBadInput) {
+			err = fmt.Errorf("%w: artifact blob is missing or corrupt", core.ErrInvalidContainer)
+		}
+		return body, size, item.Checksum, err
+	}
 	engine.EnvResolver = func(ctx context.Context, projectID string, env map[string]string) (map[string]string, error) {
 		resolved, _, err := runtimeStore.ResolveEnv(ctx, projectID, env)
 		return resolved, err
@@ -151,7 +166,7 @@ func openCore(ctx context.Context, cfg *config.Config) (*core.Engine, *identity.
 			return quota.MaxStorageBytes, quota.MaxStorageBytes > 0
 		})
 	trainStore := ml.NewTrainStore(store.DB(), store, runtimeStore)
-	inferStore := ml.NewInferStore(store.DB(), store)
+	inferStore := ml.NewInferStore(store.DB(), store, runtimeStore)
 	volumeBackend, _ := executor.(backup.VolumeBackend)
 	backupStore := backup.NewStore(store.DB(), idStore, storageRoot, volumeBackend)
 	backupStore.UseObjectStore(objects)

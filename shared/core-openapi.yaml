@@ -322,6 +322,34 @@ paths:
       responses:
         '202': { description: Queued }
         default: { $ref: '#/components/responses/Error' }
+  /v1/workers/{id}/assignments/{workload}/outputs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: workload, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: uploadWorkerOutput
+      description: Registers an immutable file from a declared output of the worker's current fenced assignment before exit. An identical retry returns the existing artifact.
+      parameters:
+        - { name: path, in: query, required: true, schema: { type: string }, example: /out/model }
+        - { name: X-Kamui-Attempt, in: header, required: true, schema: { type: integer, minimum: 1 } }
+        - { name: X-Kamui-Fence, in: header, required: true, schema: { type: string } }
+        - { name: Content-Length, in: header, required: true, schema: { type: integer, format: int64, minimum: 0, maximum: 1073741824 } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '201':
+          description: Registered artifact
+          content:
+            application/json:
+              schema: { $ref: 'services-openapi.yaml#/components/schemas/Artifact' }
+        '401': { description: Invalid worker credential }
+        '409': { description: Stale assignment, undeclared path or conflicting payload }
+        '413': { description: Output exceeds the artifact size limit }
+        '429': { description: Too many concurrent output uploads }
+        default: { $ref: '#/components/responses/Error' }
   /v1/scheduler/status:
     get:
       operationId: schedulerStatus

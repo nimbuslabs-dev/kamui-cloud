@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -168,6 +171,7 @@ pub struct ReportBody {
     pub route_kind: String,
 }
 
+#[derive(Clone)]
 pub struct Coordinator {
     base: String,
     worker_token: String,
@@ -175,6 +179,26 @@ pub struct Coordinator {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct OutputUploadError {
+    pub retryable: bool,
+    pub detail: String,
+}
+
+struct OutputBody {
+    reader: io::Take<std::fs::File>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Read for OutputBody {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::other("output upload cancelled"));
+        }
+        self.reader.read(data)
+    }
+}
 
 impl Coordinator {
     pub fn new(base: &str, worker_token: &str, ca_file: Option<&Path>) -> Result<Self, String> {
@@ -183,7 +207,8 @@ impl Coordinator {
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(Duration::from_secs(10));
         if let Some(path) = ca_file {
-            let pem = std::fs::read(path).map_err(|e| format!("read CA {}: {e}", path.display()))?;
+            let pem =
+                std::fs::read(path).map_err(|e| format!("read CA {}: {e}", path.display()))?;
             let cert = reqwest::Certificate::from_pem(&pem)
                 .map_err(|e| format!("parse CA {}: {e}", path.display()))?;
             builder = builder.add_root_certificate(cert);
@@ -191,7 +216,9 @@ impl Coordinator {
         Ok(Coordinator {
             base,
             worker_token: worker_token.to_string(),
-            http: builder.build().map_err(|e| format!("build HTTP client: {e}"))?,
+            http: builder
+                .build()
+                .map_err(|e| format!("build HTTP client: {e}"))?,
         })
     }
 
@@ -206,12 +233,15 @@ impl Coordinator {
         let url = format!("{}/v1/workers/enroll", base.trim_end_matches('/'));
         let mut builder = reqwest::blocking::Client::builder().timeout(REQUEST_TIMEOUT);
         if let Some(path) = ca_file {
-            let pem = std::fs::read(path).map_err(|e| format!("read CA {}: {e}", path.display()))?;
+            let pem =
+                std::fs::read(path).map_err(|e| format!("read CA {}: {e}", path.display()))?;
             let cert = reqwest::Certificate::from_pem(&pem)
                 .map_err(|e| format!("parse CA {}: {e}", path.display()))?;
             builder = builder.add_root_certificate(cert);
         }
-        let http = builder.build().map_err(|e| format!("build HTTP client: {e}"))?;
+        let http = builder
+            .build()
+            .map_err(|e| format!("build HTTP client: {e}"))?;
         let payload = serde_json::json!({ "token": token, "name": name, "hostname": hostname });
         let response = http
             .post(&url)
@@ -221,14 +251,27 @@ impl Coordinator {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().unwrap_or_default();
-            return Err(format!("enrollment failed: {status} — {}", summarize(&body)));
+            return Err(format!(
+                "enrollment failed: {status} — {}",
+                summarize(&body)
+            ));
         }
-        response.json().map_err(|e| format!("decode enrollment: {e}"))
+        response
+            .json()
+            .map_err(|e| format!("decode enrollment: {e}"))
     }
 
     /// Fetch an assignment-scoped artifact as a stream.
-    pub fn download_artifact(&self, worker_id: &str, artifact_id: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<u64, String> {
-        let url = format!("{}/v1/workers/{worker_id}/artifacts/{artifact_id}/content", self.base);
+    pub fn download_artifact(
+        &self,
+        worker_id: &str,
+        artifact_id: &str,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let url = format!(
+            "{}/v1/workers/{worker_id}/artifacts/{artifact_id}/content",
+            self.base
+        );
         let response = self
             .http
             .get(&url)
@@ -239,14 +282,18 @@ impl Coordinator {
         let status = response.status();
         if !status.is_success() {
             let text = response.text().unwrap_or_default();
-            return Err(format!("artifact fetch failed: {status} — {}", summarize(&text)));
+            return Err(format!(
+                "artifact fetch failed: {status} — {}",
+                summarize(&text)
+            ));
         }
-        use std::io::Read;
         let mut reader = response;
         let mut total = 0u64;
         let mut buffer = [0u8; 64 * 1024];
         loop {
-            let n = reader.read(&mut buffer).map_err(|e| format!("artifact stream: {e}"))?;
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| format!("artifact stream: {e}"))?;
             if n == 0 {
                 break;
             }
@@ -256,7 +303,54 @@ impl Coordinator {
         Ok(total)
     }
 
-    fn post(&self, path: &str, payload: &impl Serialize) -> Result<reqwest::blocking::Response, String> {
+    pub fn upload_output(
+        &self,
+        worker_id: &str,
+        assignment: (&str, i64, &str),
+        path: &str,
+        file: std::fs::File,
+        size: u64,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(), OutputUploadError> {
+        let (workload_id, attempt, fence) = assignment;
+        let url = format!(
+            "{}/v1/workers/{worker_id}/assignments/{workload_id}/outputs",
+            self.base
+        );
+        let body = OutputBody {
+            reader: file.take(size),
+            cancelled,
+        };
+        let response = self
+            .http
+            .put(url)
+            .bearer_auth(&self.worker_token)
+            .header("X-Kamui-Attempt", attempt.to_string())
+            .header("X-Kamui-Fence", fence)
+            .header("Content-Type", "application/octet-stream")
+            .query(&[("path", path)])
+            .body(reqwest::blocking::Body::sized(body, size))
+            .timeout(OUTPUT_TIMEOUT)
+            .send()
+            .map_err(|error| OutputUploadError {
+                retryable: true,
+                detail: error.to_string(),
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(OutputUploadError {
+            retryable: status.is_server_error() || status.as_u16() == 429,
+            detail: format!("output upload failed: HTTP {status}"),
+        })
+    }
+
+    fn post(
+        &self,
+        path: &str,
+        payload: &impl Serialize,
+    ) -> Result<reqwest::blocking::Response, String> {
         let url = format!("{}{}", self.base, path);
         let response = self
             .http
@@ -311,7 +405,10 @@ impl Coordinator {
             let status = response.status();
             let text = response.text().unwrap_or_default();
             if !status.is_success() {
-                return Err(format!("route registration failed: {status} — {}", summarize(&text)));
+                return Err(format!(
+                    "route registration failed: {status} — {}",
+                    summarize(&text)
+                ));
             }
             return Ok(());
         }
@@ -334,7 +431,10 @@ impl Coordinator {
         let status = response.status();
         let text = response.text().unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("report {phase} failed: {status} — {}", summarize(&text)));
+            return Err(format!(
+                "report {phase} failed: {status} — {}",
+                summarize(&text)
+            ));
         }
         Ok(())
     }
