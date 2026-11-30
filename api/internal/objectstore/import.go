@@ -21,7 +21,7 @@ const (
 )
 
 var (
-	ErrBackupImportUnavailable = errors.New("backup import requires the local object backend")
+	ErrBackupImportUnavailable = errors.New("backup import requires the local or S3 object backend")
 	restoreBucketID            = regexp.MustCompile(`^bkt-[0-9a-f]{32}$`)
 )
 
@@ -51,8 +51,30 @@ type RestoredBucket struct {
 // and object becomes visible in the same transaction as the operation result.
 // A failed operation retains its journal until CleanupBackupImport completes.
 func (s *Store) ImportBackup(ctx context.Context, projectID, actor, restoreID string, inputs []ImportObject) ([]RestoredBucket, error) {
-	backend, ok := s.backend.(*LocalBackend)
-	if !ok {
+	var reserve func(context.Context, string, string) (string, error)
+	switch backend := s.backend.(type) {
+	case *LocalBackend:
+		if err := os.MkdirAll(backend.Root, 0700); err != nil {
+			return nil, err
+		}
+		root, err := os.OpenRoot(backend.Root)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		reserve = func(ctx context.Context, projectID, restoreID string) (string, error) {
+			return s.reserveImportBucket(ctx, root, projectID, restoreID)
+		}
+	case *S3Backend:
+		reserve = func(ctx context.Context, projectID, restoreID string) (string, error) {
+			id := newID()
+			path := BucketPath(Bucket{ProjectID: projectID, ID: id})
+			if err := backend.checkImportPrefix(ctx, path); err != nil {
+				return "", err
+			}
+			return id, s.journalImportPath(ctx, projectID, restoreID, path)
+		}
+	default:
 		return nil, ErrBackupImportUnavailable
 	}
 	if !validImportProject(projectID) || actor == "" {
@@ -76,14 +98,6 @@ func (s *Store) ImportBackup(ctx context.Context, projectID, actor, restoreID st
 
 	// Reserve each new bucket path before staging any bytes. Pending blobs are
 	// accessible only to the backend because the bucket metadata does not exist.
-	if err := os.MkdirAll(backend.Root, 0700); err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(backend.Root)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
 	if err := s.journalImportPath(ctx, projectID, restoreID, importClaim); err != nil {
 		return nil, err
 	}
@@ -96,7 +110,7 @@ func (s *Store) ImportBackup(ctx context.Context, projectID, actor, restoreID st
 		}
 		index, exists := sources[input.SourceBucket]
 		if !exists {
-			id, err := s.reserveImportBucket(ctx, root, projectID, restoreID)
+			id, err := reserve(ctx, projectID, restoreID)
 			if err != nil {
 				return nil, err
 			}
@@ -118,7 +132,7 @@ func (s *Store) ImportBackup(ctx context.Context, projectID, actor, restoreID st
 		if reader == nil {
 			return nil, ErrBadInput
 		}
-		size, checksum, putErr := backend.Put(ctx, path, io.LimitReader(importReader{ctx: ctx, reader: reader}, input.Size+1))
+		size, checksum, putErr := s.backend.Put(ctx, path, io.LimitReader(importReader{ctx: ctx, reader: reader}, input.Size+1))
 		if err := errors.Join(putErr, reader.Close()); err != nil {
 			return nil, err
 		}
@@ -304,15 +318,29 @@ func (s *Store) CleanupBackupImport(ctx context.Context, restoreID string) error
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(keys) == 0 {
 		return err
 	}
-	backend, ok := s.backend.(*LocalBackend)
-	if !ok {
+	var remove func(context.Context, string) error
+	switch backend := s.backend.(type) {
+	case *LocalBackend:
+		root, err := os.OpenRoot(backend.Root)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		remove = func(ctx context.Context, key string) error {
+			local, err := filepath.Localize(key)
+			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return root.RemoveAll(local)
+		}
+	case *S3Backend:
+		remove = backend.cleanImportPrefix
+	default:
 		return ErrBackupImportUnavailable
 	}
-	root, err := os.OpenRoot(backend.Root)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
 	for _, item := range keys {
 		if item.key == importClaim {
 			if _, err := s.db.ExecContext(ctx, "DELETE FROM backup_restore_blobs WHERE restore_id=? AND blob_key=?", restoreID, item.key); err != nil {
@@ -332,14 +360,7 @@ func (s *Store) CleanupBackupImport(ctx context.Context, restoreID string) error
 		if published {
 			return fmt.Errorf("%w: cannot clean a published bucket", ErrConflict)
 		}
-		local, err := filepath.Localize(item.key)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := root.RemoveAll(local); err != nil {
+		if err := remove(ctx, item.key); err != nil {
 			return err
 		}
 		if _, err := s.db.ExecContext(ctx, "DELETE FROM backup_restore_blobs WHERE restore_id=? AND blob_key=?", restoreID, item.key); err != nil {

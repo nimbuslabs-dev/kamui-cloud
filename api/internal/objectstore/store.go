@@ -113,16 +113,12 @@ func (b *LocalBackend) Delete(ctx context.Context, key string) error {
 }
 
 type Store struct {
-	db        *sql.DB
-	backend   Backend
-	usage     func(ctx context.Context, projectID string) (int64, error)
-	quotaLook func(ctx context.Context, projectID string) (int64, bool)
+	db      *sql.DB
+	backend Backend
 }
 
-// NewStore wires the object store. usage reports the project's current stored
-// bytes; quotaLook reports the project's quota and whether one is configured.
-func NewStore(db *sql.DB, backend Backend, usage func(context.Context, string) (int64, error), quotaLook func(context.Context, string) (int64, bool)) *Store {
-	return &Store{db: db, backend: backend, usage: usage, quotaLook: quotaLook}
+func NewStore(db *sql.DB, backend Backend) *Store {
+	return &Store{db: db, backend: backend}
 }
 
 type Bucket struct {
@@ -139,6 +135,7 @@ type Object struct {
 	Checksum    string    `json:"checksum"`
 	ContentType string    `json:"content_type"`
 	CreatedAt   time.Time `json:"created_at"`
+	blobKey     string
 }
 
 func newID() string {
@@ -216,24 +213,6 @@ func (s *Store) GetBucket(ctx context.Context, projectID, bucketID string) (Buck
 	return bucket, err
 }
 
-func (s *Store) DeleteBucket(ctx context.Context, projectID, bucketID string) error {
-	bucket, err := s.GetBucket(ctx, projectID, bucketID)
-	if err != nil {
-		return err
-	}
-	objects, err := s.ListObjects(ctx, bucket, "", 10000)
-	if err != nil {
-		return err
-	}
-	for _, object := range objects {
-		_ = s.backend.Delete(ctx, BucketPath(bucket)+"/"+object.Key)
-	}
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM buckets WHERE id=?", bucketID); err != nil {
-		return err
-	}
-	return nil
-}
-
 // ValidObjectKey rejects traversal, control characters and oversized keys.
 func ValidObjectKey(key string) bool {
 	if key == "" || len(key) > MaxKeyLen {
@@ -247,70 +226,28 @@ func ValidObjectKey(key string) bool {
 	return true
 }
 
-// PutObject streams an upload atomically and enforces the project quota. The
-// blob lands in the backend only after passing the size bound; a replacement
-// upload that violates the quota removes the new blob and preserves the
-// previously stored object and its metadata.
-func (s *Store) PutObject(ctx context.Context, bucket Bucket, key, contentType string, body io.Reader) (Object, error) {
-	if !ValidObjectKey(key) {
-		return Object{}, fmt.Errorf("%w: object keys must be safe forward-slash paths", ErrBadInput)
-	}
-	size, checksum, err := s.backend.Put(ctx, BucketPath(bucket)+"/"+key, body)
-	if err != nil {
-		return Object{}, err
-	}
-	if s.usage != nil && s.quotaLook != nil {
-		if quota, enforced := s.quotaLook(ctx, bucket.ProjectID); enforced && quota > 0 {
-			used, usageErr := s.usage(ctx, bucket.ProjectID)
-			if usageErr == nil {
-				previous, getErr := s.GetObject(ctx, bucket, key)
-				var previousBytes int64
-				if getErr == nil {
-					previousBytes = previous.SizeBytes
-				}
-				if used+size-previousBytes > quota {
-					_ = s.backend.Delete(ctx, BucketPath(bucket)+"/"+key)
-					return Object{}, fmt.Errorf("%w: project limit %d bytes, used %d, incoming %d", ErrQuota, quota, used, size)
-				}
-			}
-		}
-	}
-	// Replacement: drop the superseded metadata row after the new blob is in.
-	_, _ = s.db.ExecContext(ctx, "DELETE FROM objects WHERE bucket_id=? AND key=?", bucket.ID, key)
-	return s.recordObject(ctx, bucket, key, blobRef{size: size, checksum: checksum}, contentType)
-}
-
-type blobRef struct {
-	size     int64
-	checksum string
-}
-
-func (s *Store) recordObject(ctx context.Context, bucket Bucket, key string, blob blobRef, contentType string) (Object, error) {
-	now := time.Now().UTC()
-	object := Object{BucketID: bucket.ID, Key: key, SizeBytes: blob.size, Checksum: blob.checksum, ContentType: contentType, CreatedAt: now}
-	if contentType == "" {
-		object.ContentType = "application/octet-stream"
-	}
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO objects(bucket_id,key,size_bytes,checksum,content_type,created_at) VALUES(?,?,?,?,?,?)",
-		bucket.ID, key, object.SizeBytes, object.Checksum, object.ContentType, now.UnixNano())
-	if err != nil {
-		return Object{}, err
-	}
-	return object, nil
-}
-
 func (s *Store) GetObject(ctx context.Context, bucket Bucket, key string) (Object, error) {
+	return getObject(ctx, s.db, bucket, key)
+}
+
+func getObject(ctx context.Context, db quotaQuery, bucket Bucket, key string) (Object, error) {
 	var object Object
 	var createdAt int64
-	err := s.db.QueryRowContext(ctx,
-		"SELECT bucket_id,key,size_bytes,checksum,content_type,created_at FROM objects WHERE bucket_id=? AND key=?", bucket.ID, key).
-		Scan(&object.BucketID, &object.Key, &object.SizeBytes, &object.Checksum, &object.ContentType, &createdAt)
+	err := db.QueryRowContext(ctx,
+		"SELECT bucket_id,key,size_bytes,checksum,content_type,created_at,blob_key FROM objects WHERE bucket_id=? AND key=?", bucket.ID, key).
+		Scan(&object.BucketID, &object.Key, &object.SizeBytes, &object.Checksum, &object.ContentType, &createdAt, &object.blobKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Object{}, ErrNotFound
 	}
 	object.CreatedAt = time.Unix(0, createdAt).UTC()
 	return object, err
+}
+
+func (o Object) path(bucket Bucket) string {
+	if o.blobKey != "" {
+		return o.blobKey
+	}
+	return BucketPath(bucket) + "/" + o.Key
 }
 
 // ListObjects paginates by key with a stable lexicographic cursor.
@@ -350,40 +287,11 @@ func (s *Store) OpenObject(ctx context.Context, bucket Bucket, key string) (io.R
 	if err != nil {
 		return nil, Object{}, err
 	}
-	reader, err := s.backend.Open(ctx, BucketPath(bucket)+"/"+key)
+	reader, err := s.backend.Open(ctx, object.path(bucket))
 	if err != nil {
 		return nil, Object{}, err
 	}
 	return reader, object, nil
-}
-
-func (s *Store) DeleteObject(ctx context.Context, bucket Bucket, key string) error {
-	object, err := s.GetObject(ctx, bucket, key)
-	if err != nil {
-		return err
-	}
-	if err := s.backend.Delete(ctx, BucketPath(bucket)+"/"+key); err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, "DELETE FROM objects WHERE bucket_id=? AND key=?", object.BucketID, object.Key)
-	return err
-}
-
-// ProjectStorageBytes sums stored object sizes for quota accounting.
-func (s *Store) ProjectStorageBytes(ctx context.Context, projectID string) (int64, error) {
-	var total sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
-		"SELECT SUM(o.size_bytes) FROM objects o JOIN buckets b ON b.id=o.bucket_id WHERE b.project_id=?", projectID).Scan(&total)
-	return total.Int64, err
-}
-
-// ProjectStorageBytes sums stored object sizes for quota accounting using any
-// database handle; the service layer calls it with the shared store.
-func ProjectStorageBytes(db *sql.DB, projectID string) (int64, error) {
-	var total sql.NullInt64
-	err := db.QueryRowContext(context.Background(),
-		"SELECT SUM(o.size_bytes) FROM objects o JOIN buckets b ON b.id=o.bucket_id WHERE b.project_id=?", projectID).Scan(&total)
-	return total.Int64, err
 }
 
 // VerifyChecksum recomputes an object's digest and compares it.

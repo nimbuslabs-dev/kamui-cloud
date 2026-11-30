@@ -45,7 +45,10 @@ var schema008 string
 //go:embed migrations/009.sql
 var schema009 string
 
-const LatestSchemaVersion = 9
+//go:embed migrations/010.sql
+var schema010 string
+
+const LatestSchemaVersion = 10
 
 type Repository interface {
 	EventReader
@@ -164,6 +167,7 @@ func (s *Store) migrate(ctx context.Context) (resultErr error) {
 		{7, schema007},
 		{8, schema008},
 		{9, schema009},
+		{10, schema010},
 	}
 	for _, migration := range migrations {
 		if version < migration.version {

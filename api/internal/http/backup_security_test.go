@@ -38,7 +38,7 @@ func TestBackupProjectIsolation(t *testing.T) {
 	alice, aliceProject := makeUser("alice")
 	bob, bobProject := makeUser("bob")
 	backups := backup.NewStore(coreStore.DB(), ids, root, nil)
-	backups.UseObjectStore(objectstore.NewStore(coreStore.DB(), &objectstore.LocalBackend{Root: root}, nil, nil))
+	backups.UseObjectStore(objectstore.NewStore(coreStore.DB(), &objectstore.LocalBackend{Root: root}))
 	bobBackup, err := backups.CreateObjectBackup(ctx, bobProject, bob.User.ID, nil, nil)
 	if err != nil {
 		t.Fatal(err)

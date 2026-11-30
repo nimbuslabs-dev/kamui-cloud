@@ -146,17 +146,7 @@ func openCore(ctx context.Context, cfg *config.Config) (*core.Engine, *identity.
 		objBackend = s3Backend
 	}
 
-	objects := objectstore.NewStore(store.DB(), objBackend,
-		func(ctx context.Context, projectID string) (int64, error) {
-			return objectstore.ProjectStorageBytes(store.DB(), projectID)
-		},
-		func(ctx context.Context, projectID string) (int64, bool) {
-			quota, err := opsStore.GetQuota(ctx, projectID)
-			if err != nil {
-				return 0, false
-			}
-			return quota.MaxStorageBytes, quota.MaxStorageBytes > 0
-		})
+	objects := objectstore.NewStore(store.DB(), objBackend)
 	trainStore := ml.NewTrainStore(store.DB(), store, runtimeStore)
 	inferStore := ml.NewInferStore(store.DB(), store, runtimeStore)
 	volumeBackend, _ := executor.(backup.VolumeBackend)

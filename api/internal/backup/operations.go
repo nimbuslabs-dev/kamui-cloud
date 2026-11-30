@@ -442,6 +442,11 @@ func (s *Store) RunCleanup(ctx context.Context) {
 
 func (s *Store) cleanupPending(ctx context.Context) {
 	s.cleanupInterruptedBackups(ctx)
+	if s.objects != nil {
+		if err := s.objects.CleanupBlobs(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("retry object blob cleanup", "error", err)
+		}
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+restoreColumns+" FROM backup_restores WHERE cleaned_at IS NULL AND status IN ('succeeded','failed') AND cleanup_due_at<=? ORDER BY cleanup_due_at, created_at LIMIT 16", time.Now().UnixNano())
 	if err != nil {
 		return

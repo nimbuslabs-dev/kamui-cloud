@@ -20,7 +20,7 @@ import (
 func TestObjectBackupRestoresThroughProjectObjectStore(t *testing.T) {
 	s := setupBackupStore(t)
 	ctx := context.Background()
-	objects := objectstore.NewStore(s.db, &objectstore.LocalBackend{Root: s.root}, nil, nil)
+	objects := objectstore.NewStore(s.db, &objectstore.LocalBackend{Root: s.root})
 	s.UseObjectStore(objects)
 	bucket, err := objects.CreateBucket(ctx, "default", "source-bucket", "local-admin")
 	if err != nil {

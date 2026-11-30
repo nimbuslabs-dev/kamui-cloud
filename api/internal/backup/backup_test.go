@@ -75,7 +75,7 @@ func TestBackupRestoresPublishIsolatedCopies(t *testing.T) {
 func TestRestoreRejectsLinksAndCorruptionAndCleansUp(t *testing.T) {
 	s := setupBackupStore(t)
 	ctx := context.Background()
-	objects := objectstore.NewStore(s.db, &objectstore.LocalBackend{Root: s.root}, nil, nil)
+	objects := objectstore.NewStore(s.db, &objectstore.LocalBackend{Root: s.root})
 	s.UseObjectStore(objects)
 	for i, tc := range []struct {
 		kind    byte

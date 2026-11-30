@@ -22,7 +22,7 @@ func TestImportBackupPublishesIndependentProjectBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	s := NewStore(db.DB(), &LocalBackend{Root: root}, nil, nil)
+	s := NewStore(db.DB(), &LocalBackend{Root: root})
 	source, err := s.CreateBucket(ctx, "default", "fixtures", "local-admin")
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestImportBackupQuotaRecheckAndCancellationCleanPendingBuckets(t *testing.T
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { db.Close() })
-			s := NewStore(db.DB(), &LocalBackend{Root: root}, nil, nil)
+			s := NewStore(db.DB(), &LocalBackend{Root: root})
 			startRestoreFixture(t, s, "restore-reject")
 			entries := []ImportObject{
 				{SourceBucket: "original", Key: "first", Size: 1, Open: func() (io.ReadCloser, error) {

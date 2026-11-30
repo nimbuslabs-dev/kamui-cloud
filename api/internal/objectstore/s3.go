@@ -5,19 +5,22 @@
 package objectstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // S3BackendConfig holds configuration for an S3-compatible storage backend.
@@ -36,6 +39,7 @@ type S3Backend struct {
 	client     *s3.Client
 	bucket     string
 	rootPrefix string // Prefix for all keys (e.g., "kamui/objects/")
+	uploads    chan struct{}
 }
 
 var _ Backend = (*S3Backend)(nil)
@@ -74,19 +78,25 @@ func NewS3Backend(ctx context.Context, cfg S3BackendConfig) (*S3Backend, error) 
 		if cfg.UsePathStyle || cfg.ForcePathStyle {
 			o.UsePathStyle = true
 		}
+		o.DisableLogOutputChecksumValidationSkipped = true
 	})
 
-	// Ensure bucket exists
 	_, err = s3Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: &cfg.Bucket})
 	if err != nil {
-		// Try to create the bucket
-		_, err = s3Client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &cfg.Bucket})
-		if err != nil {
-			// If bucket already exists (race), that's fine
-			if !strings.Contains(err.Error(), "BucketAlreadyExists") &&
-				!strings.Contains(err.Error(), "BucketAlreadyOwnedByYou") {
-				return nil, fmt.Errorf("failed to ensure bucket exists: %w", err)
+		var response *smithyhttp.ResponseError
+		if !errors.As(err, &response) || response.HTTPStatusCode() != 404 {
+			return nil, fmt.Errorf("s3 check bucket access: %w", err)
+		}
+		input := &s3.CreateBucketInput{Bucket: &cfg.Bucket}
+		if cfg.Endpoint == "" && sdkConfig.Region != "us-east-1" {
+			input.CreateBucketConfiguration = &types.CreateBucketConfiguration{
+				LocationConstraint: types.BucketLocationConstraint(sdkConfig.Region),
 			}
+		}
+		_, err = s3Client.CreateBucket(ctx, input)
+		var owned *types.BucketAlreadyOwnedByYou
+		if err != nil && !errors.As(err, &owned) {
+			return nil, fmt.Errorf("s3 create bucket: %w", err)
 		}
 	}
 
@@ -95,6 +105,7 @@ func NewS3Backend(ctx context.Context, cfg S3BackendConfig) (*S3Backend, error) 
 		client:     s3Client,
 		bucket:     cfg.Bucket,
 		rootPrefix: rootPrefix,
+		uploads:    make(chan struct{}, 4),
 	}, nil
 }
 
@@ -105,47 +116,125 @@ func (b *S3Backend) resolveKey(key string) string {
 	return b.rootPrefix + key
 }
 
-// Put uploads a blob to S3, computing SHA-256 checksum on the fly.
+const s3PartSize = 8 << 20
+
+// Put uses seekable, bounded part buffers so SDK retries never reread the caller's
+// stream. Completing the upload is the only operation that publishes the object.
 func (b *S3Backend) Put(ctx context.Context, key string, body io.Reader) (int64, string, error) {
+	select {
+	case b.uploads <- struct{}{}:
+		defer func() { <-b.uploads }()
+	case <-ctx.Done():
+		return 0, "", ctx.Err()
+	}
 	fullKey := b.resolveKey(key)
+	buf := make([]byte, s3PartSize)
+	hash := sha256.New()
+	reader := io.LimitReader(importReader{ctx: ctx, reader: body}, MaxObjectBytes+1)
+	readPart := func() (int, error) {
+		var count int
+		for count < len(buf) {
+			n, err := reader.Read(buf[count:])
+			count += n
+			if err != nil {
+				if err != io.EOF {
+					return 0, err
+				}
+				break
+			}
+			if n == 0 {
+				return 0, io.ErrNoProgress
+			}
+		}
+		hash.Write(buf[:count])
+		return count, nil
+	}
 
-	// Use a pipe to compute checksum while uploading
-	pr, pw := io.Pipe()
-	hasher := sha256.New()
+	n, err := readPart()
+	if err != nil {
+		return 0, "", err
+	}
+	if n < len(buf) {
+		digest := hash.Sum(nil)
+		_, err := b.client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: &b.bucket, Key: &fullKey, Body: bytes.NewReader(buf[:n]),
+			ContentLength: aws.Int64(int64(n)), ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(digest)),
+		})
+		if err != nil {
+			return 0, "", fmt.Errorf("s3 put object: %w", err)
+		}
+		return int64(n), fmt.Sprintf("sha256:%x", digest), nil
+	}
 
-	// Start a goroutine to copy data to both the pipe and the hasher
-	go func() {
-		defer pw.Close()
-		tee := io.TeeReader(body, hasher)
-		if _, err := io.Copy(pw, tee); err != nil {
-			pw.CloseWithError(err)
+	size, err := b.uploadMultipart(ctx, fullKey, buf, readPart)
+	if err != nil {
+		return 0, "", err
+	}
+	return size, fmt.Sprintf("sha256:%x", hash.Sum(nil)), nil
+}
+
+func (b *S3Backend) uploadMultipart(ctx context.Context, key string, buf []byte, readPart func() (int, error)) (size int64, err error) {
+	upload, err := b.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: &b.bucket, Key: &key, ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("s3 create multipart upload: %w", err)
+	}
+	if aws.ToString(upload.UploadId) == "" {
+		return 0, errors.New("s3 returned an empty upload ID")
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, abortErr := b.client.AbortMultipartUpload(cleanup, &s3.AbortMultipartUploadInput{
+			Bucket: &b.bucket, Key: &key, UploadId: upload.UploadId,
+		})
+		if abortErr != nil {
+			err = errors.Join(err, fmt.Errorf("s3 abort multipart upload: %w", abortErr))
 		}
 	}()
 
-	// Upload via PutObject
-	_, err := b.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: &b.bucket,
-		Key:    &fullKey,
-		Body:   pr,
+	parts := make([]types.CompletedPart, 0, 2)
+	n := len(buf)
+	for n > 0 {
+		size += int64(n)
+		if size > MaxObjectBytes {
+			return 0, ErrTooLarge
+		}
+		digest := sha256.Sum256(buf[:n])
+		checksum := base64.StdEncoding.EncodeToString(digest[:])
+		number := aws.Int32(int32(len(parts) + 1))
+		part, err := b.client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket: &b.bucket, Key: &key, UploadId: upload.UploadId, PartNumber: number,
+			Body: bytes.NewReader(buf[:n]), ContentLength: aws.Int64(int64(n)),
+			ChecksumAlgorithm: types.ChecksumAlgorithmSha256, ChecksumSHA256: &checksum,
+		})
+		if err != nil {
+			return 0, fmt.Errorf("s3 upload part %d: %w", *number, err)
+		}
+		if aws.ToString(part.ChecksumSHA256) != checksum || aws.ToString(part.ETag) == "" {
+			return 0, fmt.Errorf("s3 upload part %d: integrity verification failed", *number)
+		}
+		parts = append(parts, types.CompletedPart{PartNumber: number, ETag: part.ETag, ChecksumSHA256: &checksum})
+		n, err = readPart()
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	_, err = b.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket: &b.bucket, Key: &key, UploadId: upload.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("s3 upload failed: %w", err)
+		return 0, fmt.Errorf("s3 complete multipart upload: %w", err)
 	}
-
-	// Get the size from a head request
-	headOut, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: &b.bucket,
-		Key:    &fullKey,
-	})
-	if err != nil {
-		return 0, "", fmt.Errorf("failed to get object size after upload: %w", err)
-	}
-	size := int64(0)
-	if headOut.ContentLength != nil {
-		size = *headOut.ContentLength
-	}
-	checksum := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
-	return size, checksum, nil
+	return size, nil
 }
 
 // Open returns a ReadSeekCloser for the object at the given key.
@@ -159,7 +248,7 @@ func (b *S3Backend) Open(ctx context.Context, key string) (io.ReadSeekCloser, er
 	})
 	if err != nil {
 		var apiErr *types.NotFound
-		if err != nil && (err == io.EOF || (apiErr != nil && errors.As(err, &apiErr))) {
+		if errors.As(err, &apiErr) {
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("s3 head object failed: %w", err)
@@ -172,7 +261,9 @@ func (b *S3Backend) Open(ctx context.Context, key string) (io.ReadSeekCloser, er
 
 	// Create a custom reader that supports seeking via range requests
 	return &s3ReadSeekCloser{
+		ctx:    ctx,
 		client: b.client,
+		etag:   headOut.ETag,
 		bucket: b.bucket,
 		key:    fullKey,
 		size:   *size,
@@ -198,6 +289,8 @@ func (b *S3Backend) Delete(ctx context.Context, key string) error {
 
 // s3ReadSeekCloser implements io.ReadSeekCloser for S3 objects using range requests.
 type s3ReadSeekCloser struct {
+	ctx        context.Context
+	etag       *string
 	client     *s3.Client
 	bucket     string
 	key        string
@@ -213,6 +306,12 @@ func (r *s3ReadSeekCloser) Read(p []byte) (int, error) {
 	if r.closed {
 		return 0, io.ErrClosedPipe
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if r.offset >= r.size {
 		return 0, io.EOF
 	}
@@ -226,28 +325,33 @@ func (r *s3ReadSeekCloser) Read(p []byte) (int, error) {
 	}
 
 	// Determine how much to read
-	readSize := int64(len(p))
-	if r.offset+readSize > r.size {
-		readSize = r.size - r.offset
-	}
+	readSize := min(256<<10, r.size-r.offset)
 
 	// Download the range using S3 GetObject with Range header
 	end := r.offset + readSize - 1
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", r.offset, end)
 
-	out, err := r.client.GetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: &r.bucket,
-		Key:    &r.key,
-		Range:  &rangeHeader,
+	out, err := r.client.GetObject(r.ctx, &s3.GetObjectInput{
+		Bucket:  &r.bucket,
+		Key:     &r.key,
+		Range:   &rangeHeader,
+		IfMatch: r.etag,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("s3 download failed: %w", err)
 	}
 	defer out.Body.Close()
 
-	r.buffer = make([]byte, readSize)
+	if aws.ToInt64(out.ContentLength) != readSize {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if cap(r.buffer) < int(readSize) {
+		r.buffer = make([]byte, readSize)
+	} else {
+		r.buffer = r.buffer[:readSize]
+	}
 	n, err := io.ReadFull(out.Body, r.buffer)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	if err != nil {
 		return 0, fmt.Errorf("s3 read failed: %w", err)
 	}
 	r.bufferPos = 0
