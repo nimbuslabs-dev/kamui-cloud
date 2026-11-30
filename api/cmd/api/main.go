@@ -82,6 +82,10 @@ func main() {
 	go func() { defer close(engineDone); engine.Run(ctx) }()
 	defer func() { stop(); <-engineDone }()
 
+	deployDone := make(chan struct{})
+	go func() { defer close(deployDone); deployStore.RunReconciliation(ctx) }()
+	defer func() { stop(); <-deployDone }()
+
 	serverErr := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -320,9 +320,13 @@ paths:
       - { name: rev, in: path, required: true, schema: { type: integer } }
     post:
       operationId: releaseRevision
-      description: Schedules the revision runtime through the shared engine.
+      description: >
+        Schedules a candidate workload on the shared engine. The application must
+        respond with HTTP 2xx to GET / on port 8080. The active revision remains
+        available until candidate readiness is confirmed.
       responses:
-        '202': { description: Releasing }
+        '202': { description: Candidate scheduled or already running }
+        '409': { description: A different candidate is in progress or a previous attempt is still stopping }
         default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/deployments/{dep}/rollback:
     parameters:
@@ -330,7 +334,7 @@ paths:
       - { name: dep, in: path, required: true, schema: { type: string } }
     post:
       operationId: rollbackDeployment
-      description: Re-releases the last healthy revision.
+      description: Starts a fresh attempt of a previously healthy revision and promotes it after readiness.
       responses:
         '202': { description: Rollback started }
         default: { $ref: '#/components/responses/Error' }
@@ -581,6 +585,69 @@ paths:
       responses:
         '200': { description: Quota plus current usage }
         default: { $ref: '#/components/responses/Error' }
+  /v1/projects/{id}/alerts:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAlertRules
+      description: Lists enabled project rules. Requires workload:read.
+      responses:
+        '200':
+          description: Alert rules
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/AlertRule' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createAlertRule
+      description: >
+        Requires project:update. A service health rule observes the workload probe.
+        An omitted target monitors all services in the project. A target must be
+        the workload ID of a service in the project. Delivery is recorded locally.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [service_unhealthy] }
+                target: { type: string }
+      responses:
+        '201':
+          description: Alert rule created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertRule' }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/alerts/{alr}:
+    parameters:
+      - { name: alr, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: deleteAlertRule
+      description: Disables the rule and resolves open alerts while preserving history. Requires project:update.
+      responses:
+        '200': { description: Disabled }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/alerts/{alr}/events:
+    parameters:
+      - { name: alr, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAlertEvents
+      description: >
+        Requires workload:read in the rule's project. A continuously unhealthy
+        workload has one firing event. Recovery resolves it, and a persistent
+        failure can fire again thirty seconds after resolution.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: Most recent alert events, including resolved history
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/AlertEvent' } }
+        default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/databases:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -732,6 +799,30 @@ components:
                   code: { type: string }
                   message: { type: string }
   schemas:
+    AlertRule:
+      type: object
+      required: [id, project_id, kind, threshold, enabled, created_by, created_at]
+      properties:
+        id: { type: string }
+        project_id: { type: string }
+        kind: { type: string }
+        target: { type: string }
+        threshold: { type: integer }
+        webhook_url: { type: string }
+        enabled: { type: boolean }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+    AlertEvent:
+      type: object
+      required: [id, rule_id, state, at]
+      properties:
+        id: { type: integer, format: int64 }
+        rule_id: { type: string }
+        state: { type: string, enum: [firing, resolved] }
+        target: { type: string }
+        detail: { type: string }
+        at: { type: string, format: date-time }
+        resolved_at: { type: string, format: date-time }
     Artifact:
       type: object
       required: [id, project_id, name, kind, size_bytes, checksum, content_type, created_at]

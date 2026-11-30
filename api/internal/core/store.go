@@ -42,7 +42,10 @@ var schema007 string
 //go:embed migrations/008.sql
 var schema008 string
 
-const LatestSchemaVersion = 8
+//go:embed migrations/009.sql
+var schema009 string
+
+const LatestSchemaVersion = 9
 
 type Repository interface {
 	EventReader
@@ -160,6 +163,7 @@ func (s *Store) migrate(ctx context.Context) (resultErr error) {
 		{6, schema006},
 		{7, schema007},
 		{8, schema008},
+		{9, schema009},
 	}
 	for _, migration := range migrations {
 		if version < migration.version {
@@ -333,8 +337,25 @@ func (s *Store) Save(ctx context.Context, w Workload, cleanup bool) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := saveWorkload(ctx, tx, w, cleanup); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CancelInTransaction records cancellation alongside the owning service change.
+func (s *Store) CancelInTransaction(ctx context.Context, tx *sql.Tx, workloadID string) error {
+	workload, err := scanWorkload(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM workloads WHERE id=?", workloadID))
+	if err != nil || workload.State.Terminal() || workload.CancelRequested {
+		return err
+	}
+	workload.CancelRequested = true
+	return saveWorkload(ctx, tx, workload, false)
+}
+
+func saveWorkload(ctx context.Context, tx *sql.Tx, w Workload, cleanup bool) error {
 	var old State
-	err = tx.QueryRowContext(ctx, "SELECT state FROM workloads WHERE id=? AND revision=?", w.ID, w.Revision).Scan(&old)
+	err := tx.QueryRowContext(ctx, "SELECT state FROM workloads WHERE id=? AND revision=?", w.ID, w.Revision).Scan(&old)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict
 	}
@@ -365,7 +386,7 @@ func (s *Store) Save(ctx context.Context, w Workload, cleanup bool) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func recordEvent(ctx context.Context, tx *sql.Tx, w Workload) error {

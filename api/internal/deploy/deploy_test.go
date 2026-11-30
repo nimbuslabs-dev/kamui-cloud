@@ -195,3 +195,122 @@ func TestDeploymentSyncFromRuntime(t *testing.T) {
 }
 
 var _ = fmt.Sprintf
+
+func TestCandidateActivationPreservesTrafficAndRollback(t *testing.T) {
+	ctx := t.Context()
+	repo, store := openDeployStore(t)
+	d, err := store.CreateDeployment(ctx, "default", "candidate-check", "image", "busybox:latest", "", "", "", core.Resources{}, nil, "local-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for number := 1; number <= 3; number++ {
+		if _, err := repo.DB().ExecContext(ctx, `INSERT INTO deployment_revisions(id,deployment_id,revision,image,state,created_by,created_at)
+			VALUES(?,?,?,'busybox:latest','built','local-admin',?)`, fmt.Sprint(number), d.ID, number, time.Now().UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := func(number int) Revision {
+		t.Helper()
+		rev, err := store.ReleaseRevision(ctx, d, number, "local-admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	set := func(rev Revision, state core.State) core.Workload {
+		t.Helper()
+		w, err := repo.Get(ctx, rev.WorkloadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.State, w.Attempt = state, 1
+		w.Assignment = &core.Assignment{Attempt: 1, WorkerID: core.LocalWorker, LeaseUntil: time.Now().Add(time.Minute)}
+		if err := repo.Save(ctx, w, false); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	check := func(active, candidate int, state string) {
+		t.Helper()
+		d, err = store.GetDeployment(ctx, "default", d.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SyncDeploymentState(ctx, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.CurrentRevision != active || d.CandidateRevision != candidate || d.State != state {
+			t.Fatalf("active=%d candidate=%d state=%q, want %d %d %q", d.CurrentRevision, d.CandidateRevision, d.State, active, candidate, state)
+		}
+	}
+	var readyID string
+	store.SetRouteCheck(func(_ context.Context, w core.Workload) error {
+		if w.ID != readyID {
+			return errors.New("route not ready")
+		}
+		return nil
+	})
+	first := release(1)
+	set(first, core.Running)
+	check(0, 1, "releasing")
+	readyID = first.WorkloadID
+	check(1, 0, "running")
+	second := release(2)
+	set(second, core.Running)
+	// Reopening the service store simulates lost process state while
+	// preserving the shared durable database.
+	store = NewStore(repo.DB(), nil, repo, nil)
+	store.SetRouteCheck(func(_ context.Context, w core.Workload) error {
+		if w.ID != readyID {
+			return errors.New("route not ready")
+		}
+		return nil
+	})
+	check(1, 2, "running")
+	readyID = second.WorkloadID
+	check(2, 0, "running")
+	previous, err := repo.Get(ctx, first.WorkloadID)
+	if err != nil || !previous.CancelRequested {
+		t.Fatalf("previous workload cancellation = %+v, %v", previous, err)
+	}
+	set(first, core.Stopped)
+	failed := release(3)
+	set(failed, core.Failed)
+	check(2, 0, "running")
+	rolledBack, err := store.Rollback(ctx, d, "local-admin")
+	if err != nil || rolledBack.Revision != 1 || rolledBack.WorkloadID == first.WorkloadID {
+		t.Fatalf("rollback = %+v, %v", rolledBack, err)
+	}
+	set(rolledBack, core.Running)
+	check(2, 1, "running")
+	readyID = rolledBack.WorkloadID
+	check(1, 0, "running")
+}
+
+func TestFailedCandidateMetadataRollsBackSubmission(t *testing.T) {
+	ctx := t.Context()
+	repo, store := openDeployStore(t)
+	d, err := store.CreateDeployment(ctx, "default", "metadata-check", "image", "busybox:latest", "", "", "", core.Resources{}, nil, "local-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DB().ExecContext(ctx, `INSERT INTO deployment_revisions(id,deployment_id,revision,image,created_by,created_at)
+		VALUES('rev-test',?,1,'busybox:latest','local-admin',0)`, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DB().ExecContext(ctx, `CREATE TRIGGER reject_candidate BEFORE UPDATE OF workload_id ON deployment_revisions
+		BEGIN SELECT RAISE(ABORT,'forced metadata failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReleaseRevision(ctx, d, 1, "local-admin"); err == nil || !strings.Contains(err.Error(), "forced metadata failure") {
+		t.Fatalf("release error = %v", err)
+	}
+	workloads, err := repo.List(ctx, false)
+	if err != nil || len(workloads) != 0 {
+		t.Fatalf("orphan workloads = %v, %v", len(workloads), err)
+	}
+	d, err = store.GetDeployment(ctx, d.ProjectID, d.ID)
+	if err != nil || d.CandidateRevision != 0 {
+		t.Fatalf("candidate survived rollback: %+v, %v", d, err)
+	}
+}

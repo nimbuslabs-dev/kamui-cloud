@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/core"
 	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/identity"
 )
@@ -53,7 +54,7 @@ type Store struct {
 	core    *core.Store
 	builder *Builder
 
-	routeCheck func(ctx context.Context, workloadID string) (string, error)
+	routeCheck func(context.Context, core.Workload) error
 	buildSem   chan struct{}
 	nowFactory func() time.Time
 }
@@ -76,22 +77,23 @@ func validName(name string) bool { return deployNameRe.MatchString(name) }
 // --- Deployment model ---------------------------------------------------------
 
 type Deployment struct {
-	ID              string            `json:"id"`
-	ProjectID       string            `json:"project_id"`
-	Name            string            `json:"name"`
-	SourceKind      string            `json:"source_kind"`
-	SourceRef       string            `json:"source_ref,omitempty"`
-	BuildImage      string            `json:"build_image,omitempty"`
-	CurrentRevision int               `json:"current_revision"`
-	HealthyRevision int               `json:"healthy_revision"`
-	State           string            `json:"state"`
-	Placement       string            `json:"placement"`
-	WorkerID        string            `json:"worker_id,omitempty"`
-	Resources       core.Resources    `json:"resources"`
-	Env             map[string]string `json:"env,omitempty"`
-	CreatedBy       string            `json:"created_by"`
-	CreatedAt       time.Time         `json:"created_at"`
-	UpdatedAt       time.Time         `json:"updated_at"`
+	ID                string            `json:"id"`
+	ProjectID         string            `json:"project_id"`
+	Name              string            `json:"name"`
+	SourceKind        string            `json:"source_kind"`
+	SourceRef         string            `json:"source_ref,omitempty"`
+	BuildImage        string            `json:"build_image,omitempty"`
+	CurrentRevision   int               `json:"current_revision"`
+	CandidateRevision int               `json:"candidate_revision"`
+	HealthyRevision   int               `json:"healthy_revision"`
+	State             string            `json:"state"`
+	Placement         string            `json:"placement"`
+	WorkerID          string            `json:"worker_id,omitempty"`
+	Resources         core.Resources    `json:"resources"`
+	Env               map[string]string `json:"env,omitempty"`
+	CreatedBy         string            `json:"created_by"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
 }
 
 type Revision struct {
@@ -123,14 +125,14 @@ type Build struct {
 	CreatedBy    string     `json:"created_by"`
 }
 
-const deployColumns = "id,project_id,name,source_kind,source_ref,build_image,current_revision,healthy_revision,state,placement,worker_id,resources,env,created_by,created_at,updated_at"
+const deployColumns = "id,project_id,name,source_kind,source_ref,build_image,current_revision,healthy_revision,candidate_revision,state,placement,worker_id,resources,env,created_by,created_at,updated_at"
 
 func scanDeployment(row interface{ Scan(...any) error }) (Deployment, error) {
 	var d Deployment
 	var resources, env []byte
 	var createdAt, updatedAt int64
 	if err := row.Scan(&d.ID, &d.ProjectID, &d.Name, &d.SourceKind, &d.SourceRef, &d.BuildImage,
-		&d.CurrentRevision, &d.HealthyRevision, &d.State, &d.Placement, &d.WorkerID,
+		&d.CurrentRevision, &d.HealthyRevision, &d.CandidateRevision, &d.State, &d.Placement, &d.WorkerID,
 		&resources, &env, &d.CreatedBy, &createdAt, &updatedAt); err != nil {
 		return d, err
 	}
@@ -332,9 +334,24 @@ func (s *Store) TriggerBuild(ctx context.Context, deployment Deployment, commit 
 	if s.builder == nil {
 		return Build{}, fmt.Errorf("%w: this coordinator has no image builder (requires a local Docker daemon)", ErrForbidden)
 	}
-	var nextRevision int
-	err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(revision),0)+1 FROM deployment_revisions WHERE deployment_id=?", deployment.ID).Scan(&nextRevision)
+	select {
+	case s.builder.queue <- struct{}{}:
+	default:
+		return Build{}, fmt.Errorf("%w: build queue is full; try again shortly", ErrConflict)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		<-s.builder.queue
+		return Build{}, err
+	}
+	defer tx.Rollback()
+	var nextRevision int
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision),0)+1 FROM (
+		SELECT revision FROM deployment_revisions WHERE deployment_id=?
+		UNION ALL SELECT revision FROM builds WHERE deployment_id=?
+	)`, deployment.ID, deployment.ID).Scan(&nextRevision)
+	if err != nil {
+		<-s.builder.queue
 		return Build{}, err
 	}
 	now := s.now()
@@ -342,23 +359,18 @@ func (s *Store) TriggerBuild(ctx context.Context, deployment Deployment, commit 
 		ID: strings.ReplaceAll(newID("bld"), "-", ""), DeploymentID: deployment.ID, Revision: nextRevision,
 		Status: "queued", CommitSHA: commit, StartedAt: now, CreatedBy: actor,
 	}
-	if _, err := s.db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		"INSERT INTO builds(id,deployment_id,revision,status,reason,commit_sha,started_at,created_by) VALUES(?,?,?,?,?,?,?,?)",
 		build.ID, deployment.ID, build.Revision, build.Status, "", commit, now.UnixNano(), actor); err != nil {
+		<-s.builder.queue
 		return Build{}, err
 	}
-	// Snapshot the build inputs; the queue worker must not race later edits.
-	input := buildInput{
-		Build: build, Deployment: deployment, Commit: commit, GitToken: gitToken, Dockerfile: dockerfile,
+	if err := tx.Commit(); err != nil {
+		<-s.builder.queue
+		return Build{}, err
 	}
-	select {
-	case s.builder.queue <- input:
-	default:
-		s.finishBuild(ctx, build.ID, "failed", "build queue is full; try again shortly", "", "")
-		return s.GetBuild(ctx, build.ID)
-	}
-	go s.runBuild(input)
-	return s.GetBuild(ctx, build.ID)
+	go s.runBuild(buildInput{Build: build, Deployment: deployment, Commit: commit, GitToken: gitToken, Dockerfile: dockerfile})
+	return build, nil
 }
 
 type buildInput struct {
@@ -370,53 +382,58 @@ type buildInput struct {
 }
 
 func (s *Store) runBuild(input buildInput) {
+	defer func() { <-s.builder.queue }()
 	s.buildSem <- struct{}{}
 	defer func() { <-s.buildSem }()
 	ctx, cancel := context.WithTimeout(context.Background(), BuildTimeout)
 	defer cancel()
-	_, _ = s.db.ExecContext(ctx, "UPDATE builds SET status='building' WHERE id=?", input.Build.ID)
-
-	var result buildResult
-	// The target tag is computed up front so the recorded revision image is
-	// the tag actually applied to the built image.
-	targetTag := fmt.Sprintf("kamui-deploy/%s:%d", input.Deployment.Name, input.Build.Revision)
-	switch input.Deployment.SourceKind {
-	case "git":
-		result = s.builder.BuildFromGit(ctx, input.Deployment.SourceRef, input.Commit, input.GitToken, targetTag)
-	case "dockerfile":
-		result = s.builder.BuildFromDockerfile(ctx, input.Dockerfile, targetTag)
-	case "image":
-		result = s.builder.ResolveImage(ctx, input.Deployment.SourceRef)
-	default:
-		result = buildResult{Err: fmt.Errorf("unknown source kind")}
-	}
-	if result.Err != nil {
-		s.finishBuild(ctx, input.Build.ID, "failed", result.Err.Error(), "", "")
-		_, _ = s.db.ExecContext(ctx, "UPDATE deployments SET state='build_failed', updated_at=? WHERE id=?", s.now().UnixNano(), input.Deployment.ID)
-		return
-	}
-	// Register the revision with the built image.
-	next := input.Build.Revision
-	imageTag := fmt.Sprintf("kamui-deploy/%s:%d", input.Deployment.Name, next)
-	_, _ = s.db.ExecContext(ctx, "UPDATE builds SET status='succeeded', image=?, image_digest=?, finished_at=? WHERE id=?",
-		imageTag, result.Digest, s.now().UnixNano(), input.Build.ID)
-	revID := strings.ReplaceAll(newID("rev"), "-", "")
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO deployment_revisions(id,deployment_id,revision,image,image_digest,source_commit,workload_id,state,note,created_by,created_at) VALUES(?,?,?,?,?,?,?,'built',?,?,?)",
-		revID, input.Deployment.ID, next, imageTag, result.Digest, input.Build.CommitSHA, "", input.Build.CreatedBy, s.now().UnixNano(), s.now().UnixNano())
+	err := s.executeBuild(ctx, input)
 	if err != nil {
-		slog.Error("record deployment revision", "error", err)
-		return
+		finish, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, updateErr := s.db.ExecContext(finish, "UPDATE builds SET status='failed',reason=?,finished_at=? WHERE id=?",
+			err.Error(), s.now().UnixNano(), input.Build.ID); updateErr != nil {
+			slog.Error("record deployment build failure", "build_id", input.Build.ID, "error", updateErr)
+		}
 	}
-	_, _ = s.db.ExecContext(ctx,
-		"UPDATE deployments SET current_revision=?, updated_at=? WHERE id=? AND current_revision<?",
-		next, s.now().UnixNano(), input.Deployment.ID, next)
 }
 
-func (s *Store) finishBuild(ctx context.Context, buildID, status, reason string, image, digest string) {
-	_, _ = s.db.ExecContext(ctx,
-		"UPDATE builds SET status=?, reason=?, image=?, image_digest=?, finished_at=? WHERE id=?",
-		status, reason, image, digest, s.now().UnixNano(), buildID)
+func (s *Store) executeBuild(ctx context.Context, input buildInput) error {
+	if _, err := s.db.ExecContext(ctx, "UPDATE builds SET status='building' WHERE id=?", input.Build.ID); err != nil {
+		return err
+	}
+	var result buildResult
+	image := fmt.Sprintf("kamui-deploy/%s:%d", input.Deployment.ID, input.Build.Revision)
+	switch input.Deployment.SourceKind {
+	case "git":
+		result = s.builder.BuildFromGit(ctx, input.Deployment.SourceRef, input.Commit, input.GitToken, image)
+	case "dockerfile":
+		result = s.builder.BuildFromDockerfile(ctx, input.Dockerfile, image)
+	case "image":
+		image = input.Deployment.SourceRef
+		result = s.builder.ResolveImage(ctx, image)
+	default:
+		return errors.New("unknown deployment source kind")
+	}
+	if result.Err != nil {
+		return result.Err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := s.now().UnixNano()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO deployment_revisions(id,deployment_id,revision,image,image_digest,source_commit,state,created_by,created_at)
+		VALUES(?,?,?,?,?,?,'built',?,?)`, strings.ReplaceAll(newID("rev"), "-", ""), input.Deployment.ID, input.Build.Revision,
+		image, result.Digest, result.Commit, input.Build.CreatedBy, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE builds SET status='succeeded',commit_sha=?,image=?,image_digest=?,finished_at=? WHERE id=?`,
+		result.Commit, image, result.Digest, now, input.Build.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetBuild(ctx context.Context, buildID string) (Build, error) {
@@ -428,158 +445,396 @@ func (s *Store) GetBuild(ctx context.Context, buildID string) (Build, error) {
 	return build, err
 }
 
-// ReleaseRevision schedules the revision's runtime through the shared engine.
-// It never replaces a healthy revision's running workload until the new one
-// reaches readiness; rollback pins the previous revision's image.
+// ReleaseRevision registers a candidate and its workload atomically. Only
+// reconciliation can move the active revision pointer.
 func (s *Store) ReleaseRevision(ctx context.Context, deployment Deployment, revision int, actor string) (Revision, error) {
-	rev, err := s.GetRevision(ctx, deployment.ID, revision)
+	d, err := s.GetDeployment(ctx, deployment.ProjectID, deployment.ID)
 	if err != nil {
 		return Revision{}, err
 	}
-	submission := core.Submission{
-		Service:     "deploy",
-		Kind:        "service",
-		Image:       rev.Image,
-		ImageDigest: rev.ImageDigest,
-		Env:         deployment.Env,
-		Network:     "private",
-		Placement:   deployment.Placement,
-		WorkerID:    deployment.WorkerID,
-		Priority:    50,
+	rev, err := s.GetRevision(ctx, d.ID, revision)
+	if err != nil {
+		return Revision{}, err
 	}
-	submission.Resources = deployment.Resources
-	submission.SetScope(deployment.ProjectID, actor)
+	if rev.WorkloadID != "" && (d.CurrentRevision == revision || d.CandidateRevision == revision) {
+		w, err := s.core.Get(ctx, rev.WorkloadID)
+		if err != nil {
+			return Revision{}, err
+		}
+		if !w.State.Terminal() {
+			if w.CancelRequested {
+				return Revision{}, fmt.Errorf("%w: this revision is stopping", ErrConflict)
+			}
+			return rev, nil
+		}
+	}
+	if d.CandidateRevision != 0 {
+		return Revision{}, fmt.Errorf("%w: another candidate is already in progress", ErrConflict)
+	}
+	if rev.WorkloadID != "" && d.CurrentRevision != revision {
+		w, err := s.core.Get(ctx, rev.WorkloadID)
+		if err != nil {
+			return Revision{}, err
+		}
+		if !w.State.Terminal() {
+			return Revision{}, fmt.Errorf("%w: wait for the previous attempt of this revision to stop", ErrConflict)
+		}
+	}
+	submission := core.Submission{
+		Service: "deploy", Kind: "service", Image: rev.Image, ImageDigest: rev.ImageDigest, Env: d.Env,
+		Network: "private", Placement: d.Placement, WorkerID: d.WorkerID, Priority: 50, Resources: d.Resources,
+		HealthCheck: &core.HealthCheck{Kind: "http", Port: 8080, Path: "/"},
+	}
+	submission.SetScope(d.ProjectID, actor)
 	if err := submission.Normalize(); err != nil {
 		return Revision{}, fmt.Errorf("%w: %v", ErrBadInput, err)
 	}
-	workload, _, err := s.core.SubmitForProjectAs(ctx, deployment.ProjectID, actor, submission, "deploy:"+deployment.ID+":"+fmt.Sprint(revision))
-	if err != nil {
-		if errors.Is(err, core.ErrConflict) {
-			// This revision already has its runtime; reuse it.
-			_, _ = s.db.ExecContext(ctx, "UPDATE deployments SET state='running', updated_at=? WHERE id=?", s.now().UnixNano(), deployment.ID)
-			return s.GetRevision(ctx, deployment.ID, revision)
+	key := "deploy:" + d.ID + ":" + uuid.NewString()
+	_, _, err = s.core.SubmitForProjectWith(ctx, d.ProjectID, actor, submission, key, func(tx *sql.Tx, workload core.Workload) error {
+		result, err := tx.ExecContext(ctx, `UPDATE deployments SET candidate_revision=?,
+			state=CASE WHEN current_revision=0 THEN 'queued' ELSE state END, updated_at=?
+			WHERE id=? AND candidate_revision=0 AND current_revision=? AND state<>'stopping'`,
+			revision, s.now().UnixNano(), d.ID, d.CurrentRevision)
+		if err := requireDeploymentChange(result, err); err != nil {
+			return err
 		}
-		return Revision{}, err
-	}
-	_, _ = s.db.ExecContext(ctx, "UPDATE deployment_revisions SET workload_id=?, state='releasing' WHERE id=?", workload.ID, rev.ID)
-	_, _ = s.db.ExecContext(ctx, "UPDATE deployments SET current_revision=?, state='releasing', updated_at=? WHERE id=?", revision, s.now().UnixNano(), deployment.ID)
-	return s.GetRevision(ctx, deployment.ID, revision)
-}
-
-// SyncDeploymentState derives deployment state from its current revision's
-// workload. The engine remains the single writer of workload state.
-func (s *Store) SyncDeploymentState(ctx context.Context, deployment *Deployment) {
-	if deployment.CurrentRevision == 0 {
-		return
-	}
-	rev, err := s.GetRevision(ctx, deployment.ID, deployment.CurrentRevision)
-	if err != nil || rev.WorkloadID == "" {
-		return
-	}
-	workload, err := s.core.Get(ctx, rev.WorkloadID)
-	if err != nil {
-		return
-	}
-	updates := map[core.State]string{
-		core.Running:   "running",
-		core.Starting:  "releasing",
-		core.Assigned:  "releasing",
-		core.Queued:    "queued",
-		core.Pending:   "queued",
-		core.Stopped:   "stopped",
-		core.Failed:    "failed",
-		core.Cancelled: "stopped",
-		core.Stopping:  "stopping",
-		core.Unhealthy: "unhealthy",
-	}
-	if state, ok := updates[workload.State]; ok && state != deployment.State {
-		_, _ = s.db.ExecContext(ctx, "UPDATE deployments SET state=?, updated_at=? WHERE id=?", state, s.now().UnixNano(), deployment.ID)
-		deployment.State = state
-		if workload.State == core.Running {
-			// Readiness is proven by a live route; a running workload without
-			// one is not yet healthy.
-			if _, routeErr := s.routeLookup(ctx, workload.ID); routeErr == nil {
-				_, _ = s.db.ExecContext(ctx, "UPDATE deployments SET healthy_revision=?, updated_at=? WHERE id=?", deployment.CurrentRevision, s.now().UnixNano(), deployment.ID)
-				deployment.HealthyRevision = deployment.CurrentRevision
+		// A stopped active revision can be restarted as a candidate without
+		// exposing its new runtime before readiness.
+		if d.CurrentRevision == revision {
+			if _, err := tx.ExecContext(ctx, "UPDATE deployments SET current_revision=0, state='queued' WHERE id=?", d.ID); err != nil {
+				return err
 			}
 		}
-	}
-}
-
-// routeLookup is set by the HTTP layer to avoid a circular dependency on the
-// runtime package; it reports whether a live service route exists.
-func (s *Store) routeLookup(ctx context.Context, workloadID string) (string, error) {
-	if s.routeCheck == nil {
-		return "", errors.New("route check unavailable")
-	}
-	return s.routeCheck(ctx, workloadID)
-}
-
-// SetRouteCheck installs the route-lookup hook.
-func (s *Store) SetRouteCheck(fn func(ctx context.Context, workloadID string) (string, error)) {
-	s.routeCheck = fn
-}
-
-// --- Rollback and lifecycle ------------------------------------------------------
-
-func (s *Store) Rollback(ctx context.Context, deployment Deployment, actor string) (Revision, error) {
-	if deployment.HealthyRevision <= 0 || deployment.HealthyRevision >= deployment.CurrentRevision {
-		return Revision{}, fmt.Errorf("%w: no previous healthy revision to roll back to", ErrConflict)
-	}
-	rev, err := s.ReleaseRevision(ctx, deployment, deployment.HealthyRevision, actor)
+		result, err = tx.ExecContext(ctx, "UPDATE deployment_revisions SET workload_id=?, state='candidate' WHERE id=? AND workload_id=?",
+			workload.ID, rev.ID, rev.WorkloadID)
+		return requireDeploymentChange(result, err)
+	})
 	if err != nil {
 		return Revision{}, err
 	}
-	_, _ = s.db.ExecContext(ctx,
-		"UPDATE deployments SET current_revision=?, state='releasing', updated_at=? WHERE id=?",
-		deployment.HealthyRevision, s.now().UnixNano(), deployment.ID)
-	_, _ = s.db.ExecContext(ctx, "UPDATE deployment_revisions SET note='rollback target' WHERE id=?", rev.ID)
-	return s.GetRevision(ctx, deployment.ID, deployment.HealthyRevision)
+	return s.GetRevision(ctx, d.ID, revision)
 }
 
-// StopRuntime cancels the current revision's workload.
-func (s *Store) StopRuntime(ctx context.Context, deployment Deployment) error {
-	if deployment.CurrentRevision == 0 {
-		return ErrNotFound
-	}
-	rev, err := s.GetRevision(ctx, deployment.ID, deployment.CurrentRevision)
-	if err != nil || rev.WorkloadID == "" {
-		return ErrNotFound
-	}
-	workload, err := s.core.Get(ctx, rev.WorkloadID)
+func requireDeploymentChange(result sql.Result, err error) error {
 	if err != nil {
 		return err
 	}
-	if workload.State.Terminal() {
-		return nil
-	}
-	if err := s.cancelWorkload(ctx, rev.WorkloadID); err != nil {
+	n, err := result.RowsAffected()
+	if err != nil {
 		return err
 	}
-	_, _ = s.db.ExecContext(ctx, "UPDATE deployments SET state='stopping', updated_at=? WHERE id=?", s.now().UnixNano(), deployment.ID)
+	if n != 1 {
+		return fmt.Errorf("%w: deployment state changed", ErrConflict)
+	}
 	return nil
 }
 
-// cancelWorkload records cancellation intent through the coordinator's CAS
-// path; the engine performs the actual stop.
-func (s *Store) cancelWorkload(ctx context.Context, workloadID string) error {
-	for {
-		workload, err := s.core.Get(ctx, workloadID)
-		if err != nil || workload.State.Terminal() || workload.CancelRequested {
+// SyncDeploymentState checks the candidate on each inspection and proxy access;
+// route registration can occur after the worker first reports RUNNING.
+func (s *Store) SyncDeploymentState(ctx context.Context, deployment *Deployment) error {
+	if deployment.CandidateRevision != 0 {
+		if err := s.reconcileCandidate(ctx, *deployment); err != nil && !errors.Is(err, ErrConflict) {
 			return err
 		}
-		workload.CancelRequested = true
-		if err := s.core.Save(ctx, workload, false); !errors.Is(err, core.ErrConflict) {
+	}
+	d, err := s.GetDeployment(ctx, deployment.ProjectID, deployment.ID)
+	if err != nil {
+		return err
+	}
+	if d.CurrentRevision != 0 {
+		rev, err := s.GetRevision(ctx, d.ID, d.CurrentRevision)
+		if err != nil {
 			return err
+		}
+		w, err := s.core.Get(ctx, rev.WorkloadID)
+		if err != nil {
+			return err
+		}
+		state := deploymentWorkloadState(w.State)
+		if w.CancelRequested && !w.State.Terminal() {
+			state = "stopping"
+		}
+		if state != d.State {
+			_, err = s.db.ExecContext(ctx, "UPDATE deployments SET state=?,updated_at=? WHERE id=? AND current_revision=? AND state=?",
+				state, s.now().UnixNano(), d.ID, d.CurrentRevision, d.State)
+			if err != nil {
+				return err
+			}
+			d, err = s.GetDeployment(ctx, d.ProjectID, d.ID)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	*deployment = d
+	return nil
+}
+
+// RunReconciliation evaluates candidates in bounded batches without making
+// deployment activation depend on an inspection or an incoming request.
+func (s *Store) RunReconciliation(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	cursor := ""
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			next, err := s.reconcileCandidates(ctx, cursor)
+			if err != nil && ctx.Err() == nil {
+				slog.Error("reconcile deployment candidates", "error", err)
+			}
+			cursor = next
 		}
 	}
 }
 
+func (s *Store) reconcileCandidates(ctx context.Context, cursor string) (string, error) {
+	const batchSize = 16
+	rows, err := s.db.QueryContext(ctx, "SELECT "+deployColumns+" FROM deployments WHERE candidate_revision<>0 AND id>? ORDER BY id LIMIT ?", cursor, batchSize)
+	if err != nil {
+		return cursor, err
+	}
+	defer rows.Close()
+	var batch []Deployment
+	for rows.Next() {
+		d, err := scanDeployment(rows)
+		if err != nil {
+			return cursor, err
+		}
+		batch = append(batch, d)
+	}
+	if err := rows.Err(); err != nil {
+		return cursor, err
+	}
+	if err := rows.Close(); err != nil {
+		return cursor, err
+	}
+	for _, d := range batch {
+		if err := s.reconcileCandidate(ctx, d); err != nil && !errors.Is(err, ErrConflict) && ctx.Err() == nil {
+			slog.Error("reconcile deployment candidate", "deployment_id", d.ID, "error", err)
+		}
+	}
+	if len(batch) < batchSize {
+		return "", nil
+	}
+	return batch[len(batch)-1].ID, nil
+}
+
+func deploymentWorkloadState(state core.State) string {
+	switch state {
+	case core.Running:
+		return "running"
+	case core.Unhealthy:
+		return "unhealthy"
+	case core.Starting, core.Assigned:
+		return "releasing"
+	case core.Queued, core.Pending:
+		return "queued"
+	case core.Stopped, core.Cancelled:
+		return "stopped"
+	case core.Stopping:
+		return "stopping"
+	default:
+		return "failed"
+	}
+}
+
+func candidateDeploymentState(state core.State) string {
+	if state == core.Pending || state == core.Queued {
+		return "queued"
+	}
+	return "releasing"
+}
+
+// SetRouteCheck configures the assignment-aware application probe.
+func (s *Store) SetRouteCheck(fn func(context.Context, core.Workload) error) {
+	s.routeCheck = fn
+}
+
+func (s *Store) reconcileCandidate(ctx context.Context, d Deployment) error {
+	rev, err := s.GetRevision(ctx, d.ID, d.CandidateRevision)
+	if err != nil {
+		return err
+	}
+	w, err := s.core.Get(ctx, rev.WorkloadID)
+	if err != nil {
+		return err
+	}
+	if w.ProjectID != d.ProjectID || w.Submission.Service != "deploy" || w.Submission.Kind != "service" {
+		return fmt.Errorf("invalid candidate workload association")
+	}
+
+	const readinessBudget = 90 * time.Second
+	state := "candidate"
+	finished := w.State.Terminal() || w.CancelRequested
+	if finished {
+		state = "failed"
+	} else if w.State != core.Queued && w.State != core.Pending {
+		state = "starting_candidate"
+	}
+	a := w.Assignment
+	ready := !finished && w.State == core.Running && a != nil && a.LeaseUntil.After(s.now()) && s.routeCheck != nil &&
+		s.routeCheck(ctx, w) == nil
+	if ready {
+		state = "active"
+	} else if a != nil && !a.Deadline.IsZero() && s.now().After(a.Deadline.Add(readinessBudget)) {
+		state, finished = "failed", true
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !ready && !finished && state == rev.State && d.State != "created" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	switch {
+	case ready:
+		// Recheck the workload snapshot in the write transaction. The network
+		// probe ran outside SQLite and might have raced a lease or state change.
+		var snapshot []byte
+		if err := tx.QueryRowContext(ctx, "SELECT snapshot FROM workloads WHERE id=? AND project_id=?", w.ID, d.ProjectID).Scan(&snapshot); err != nil {
+			return err
+		}
+		var live core.Workload
+		if err := json.Unmarshal(snapshot, &live); err != nil {
+			return err
+		}
+		if live.State != core.Running || live.CancelRequested || live.Assignment == nil || live.Attempt != w.Attempt ||
+			live.Assignment.Fence != a.Fence || live.Assignment.WorkerID != a.WorkerID ||
+			live.Assignment.RuntimeID != a.RuntimeID || !live.Assignment.LeaseUntil.After(s.now()) {
+			return ErrConflict
+		}
+		if a.WorkerID != core.LocalWorker {
+			var routeValid bool
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM service_routes r
+				JOIN remote_workers worker ON worker.id=r.worker_id AND worker.status IN ('approved','draining')
+				WHERE r.workload_id=? AND r.project_id=? AND r.worker_id=? AND r.attempt=? AND r.fence=?
+				AND r.expires_at>? AND r.kind='http' AND r.port=?)`,
+				w.ID, d.ProjectID, a.WorkerID, w.Attempt, a.Fence, s.now().UnixNano(), 8080).Scan(&routeValid)
+			if err != nil {
+				return err
+			}
+			if !routeValid {
+				return ErrConflict
+			}
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE deployments SET current_revision=?, healthy_revision=?,
+			candidate_revision=0,state='running',updated_at=? WHERE id=? AND candidate_revision=? AND current_revision=?`,
+			rev.Revision, rev.Revision, s.now().UnixNano(), d.ID, rev.Revision, d.CurrentRevision)
+		if err := requireDeploymentChange(result, err); err != nil {
+			return err
+		}
+		if d.CurrentRevision != 0 {
+			var previousWorkload string
+			if err := tx.QueryRowContext(ctx, "UPDATE deployment_revisions SET state='previously_healthy' WHERE deployment_id=? AND revision=? RETURNING workload_id",
+				d.ID, d.CurrentRevision).Scan(&previousWorkload); err != nil {
+				return err
+			}
+			if err := s.core.CancelInTransaction(ctx, tx, previousWorkload); err != nil {
+				return err
+			}
+		}
+	case finished:
+		result, err := tx.ExecContext(ctx, `UPDATE deployments SET candidate_revision=0,state=CASE WHEN current_revision=0 THEN 'failed' ELSE state END,
+			updated_at=? WHERE id=? AND candidate_revision=?`, s.now().UnixNano(), d.ID, rev.Revision)
+		if err := requireDeploymentChange(result, err); err != nil {
+			return err
+		}
+		if err := s.core.CancelInTransaction(ctx, tx, w.ID); err != nil {
+			return err
+		}
+	default:
+		result, err := tx.ExecContext(ctx, `UPDATE deployments SET state=CASE WHEN current_revision=0 THEN ? ELSE state END,
+			updated_at=? WHERE id=? AND candidate_revision=?`, candidateDeploymentState(w.State), s.now().UnixNano(), d.ID, rev.Revision)
+		if err := requireDeploymentChange(result, err); err != nil {
+			return err
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE deployment_revisions SET state=?,
+		last_healthy_at=CASE WHEN ?='active' THEN ? ELSE last_healthy_at END WHERE id=? AND workload_id=?`,
+		state, state, s.now().UnixNano(), rev.ID, w.ID)
+	if err := requireDeploymentChange(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Rollback(ctx context.Context, deployment Deployment, actor string) (Revision, error) {
+	d, err := s.GetDeployment(ctx, deployment.ProjectID, deployment.ID)
+	if err != nil {
+		return Revision{}, err
+	}
+	var previous int
+	err = s.db.QueryRowContext(ctx, `SELECT revision FROM deployment_revisions WHERE deployment_id=?
+		AND last_healthy_at>0 AND revision<>? ORDER BY last_healthy_at DESC,revision DESC LIMIT 1`, d.ID, d.CurrentRevision).Scan(&previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Revision{}, fmt.Errorf("%w: no previous healthy revision to roll back to", ErrConflict)
+	}
+	if err != nil {
+		return Revision{}, err
+	}
+	return s.ReleaseRevision(ctx, d, previous, actor)
+}
+
+// StopRuntime cancels the active and candidate workloads in one transaction.
+func (s *Store) StopRuntime(ctx context.Context, deployment Deployment) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	d, err := scanDeployment(tx.QueryRowContext(ctx, "SELECT "+deployColumns+" FROM deployments WHERE id=? AND project_id=?", deployment.ID, deployment.ProjectID))
+	if err != nil {
+		return err
+	}
+	if d.CurrentRevision == 0 && d.CandidateRevision == 0 {
+		return ErrNotFound
+	}
+	for _, number := range []int{d.CurrentRevision, d.CandidateRevision} {
+		if number == 0 {
+			continue
+		}
+		rev, err := scanRevision(tx.QueryRowContext(ctx, "SELECT "+revisionColumns+" FROM deployment_revisions WHERE deployment_id=? AND revision=?", d.ID, number))
+		if err != nil {
+			return err
+		}
+		if err := s.core.CancelInTransaction(ctx, tx, rev.WorkloadID); err != nil {
+			return err
+		}
+		if number == d.CandidateRevision {
+			if _, err := tx.ExecContext(ctx, "UPDATE deployment_revisions SET state='stopped' WHERE id=?", rev.ID); err != nil {
+				return err
+			}
+		}
+	}
+	state := "stopping"
+	if d.CurrentRevision == 0 {
+		state = "stopped"
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE deployments SET state=?,candidate_revision=0,updated_at=? WHERE id=?", state, s.now().UnixNano(), d.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) StartRuntime(ctx context.Context, deployment Deployment, actor string) error {
-	if deployment.CurrentRevision == 0 {
+	revision := deployment.CurrentRevision
+	if revision == 0 {
+		err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(revision),0) FROM deployment_revisions WHERE deployment_id=?", deployment.ID).Scan(&revision)
+		if err != nil {
+			return err
+		}
+	}
+	if revision == 0 {
 		return fmt.Errorf("%w: nothing has been built yet", ErrConflict)
 	}
-	_, err := s.ReleaseRevision(ctx, deployment, deployment.CurrentRevision, actor)
+	_, err := s.ReleaseRevision(ctx, deployment, revision, actor)
 	return err
 }
 

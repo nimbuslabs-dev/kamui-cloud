@@ -125,14 +125,6 @@ func openCore(ctx context.Context, cfg *config.Config) (*core.Engine, *identity.
 		}
 	}
 	deployStore := deploy.NewStore(store.DB(), idStore, store, builder)
-	deployStore.SetRouteCheck(func(ctx context.Context, workloadID string) (string, error) {
-		route, err := runtimeStore.GetRoute(ctx, workloadID)
-		if err != nil {
-			return "", err
-		}
-		return route.WorkloadID, nil
-	})
-
 	opsStore := ops.NewStore(store.DB(), store)
 
 	// Create object storage backend - use S3 if configured, otherwise local

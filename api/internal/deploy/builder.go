@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/api/types/build"
 	"github.com/docker/docker/client"
@@ -24,16 +26,17 @@ import (
 // directory from authorized sources only; nothing of the host is mounted.
 type Builder struct {
 	client  *client.Client
-	queue   chan buildInput
+	queue   chan struct{}
 	workDir string
 }
 
 func NewBuilder(cli *client.Client, workDir string) *Builder {
-	return &Builder{client: cli, queue: make(chan buildInput, 8), workDir: workDir}
+	return &Builder{client: cli, queue: make(chan struct{}, 8), workDir: workDir}
 }
 
 type buildResult struct {
 	Digest string
+	Commit string
 	Err    error
 }
 
@@ -49,15 +52,14 @@ func (b *Builder) BuildFromGit(ctx context.Context, repoURL, commit, token, base
 	if err != nil {
 		return buildResult{Err: err}
 	}
-	if sha != "" {
-		_ = sha // recorded by the store from the build input; archive content is authoritative
-	}
 	contextDir, err := b.materialize(archive)
 	if err != nil {
 		return buildResult{Err: err}
 	}
 	defer os.RemoveAll(contextDir)
-	return b.buildContext(ctx, contextDir, baseTag)
+	result := b.buildContext(ctx, contextDir, baseTag)
+	result.Commit = sha
+	return result
 }
 
 // BuildFromDockerfile builds from a client-supplied Dockerfile with a context
@@ -119,30 +121,58 @@ func fetchGitArchive(ctx context.Context, repoURL, commit, token string) ([]byte
 	if strings.Count(parts, "/") != 1 {
 		return nil, "", fmt.Errorf("%w: repository URL must be https://github.com/{owner}/{repo}", ErrBadInput)
 	}
-	sha := commit
-	if sha == "" {
-		sha = "HEAD"
+	ref := commit
+	if ref == "" {
+		ref = "HEAD"
 	}
-	url := fmt.Sprintf("https://api.github.com/repos/%s/tarball/%s", parts, sha)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	httpClient := &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) != 1 || req.URL.Scheme != "https" || req.URL.Host != "codeload.github.com" {
+			return fmt.Errorf("unexpected repository archive redirect")
+		}
+		req.Header.Del("Authorization")
+		return nil
+	}}
+	request := func(path, accept string) (*http.Response, error) {
+		endpoint := "https://api.github.com/repos/" + parts + path
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", accept)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("fetch repository snapshot: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+				return nil, fmt.Errorf("%w: repository or ref is unavailable or unauthorized", ErrForbidden)
+			}
+			return nil, fmt.Errorf("repository snapshot request returned HTTP %d", resp.StatusCode)
+		}
+		return resp, nil
+	}
+	resolved, err := request("/commits/"+url.PathEscape(ref), "application/vnd.github.sha")
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := http.DefaultClient.Do(req)
+	shaBytes, err := io.ReadAll(io.LimitReader(resolved.Body, 128))
+	resolved.Body.Close()
 	if err != nil {
-		return nil, "", fmt.Errorf("fetch repository snapshot: %w", err)
+		return nil, "", err
+	}
+	sha := strings.TrimSpace(string(shaBytes))
+	if len(sha) != 40 || !ValidCommit(sha) || (commit != "" && !strings.HasPrefix(sha, commit)) {
+		return nil, "", fmt.Errorf("repository returned an invalid commit SHA")
+	}
+	resp, err := request("/tarball/"+sha, "application/vnd.github+json")
+	if err != nil {
+		return nil, "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound {
-		return nil, "", fmt.Errorf("%w: repository is unavailable or the credentials are not authorized for it", ErrForbidden)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("repository snapshot request returned HTTP %d", resp.StatusCode)
-	}
 	archive, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitArchiveBytes+1))
 	if err != nil {
 		return nil, "", err
@@ -150,7 +180,7 @@ func fetchGitArchive(ctx context.Context, repoURL, commit, token string) ([]byte
 	if int64(len(archive)) > MaxGitArchiveBytes {
 		return nil, "", fmt.Errorf("%w: repository snapshot exceeds the build size limit", ErrBadInput)
 	}
-	return archive, "", nil
+	return archive, sha, nil
 }
 
 // materialize extracts a GitHub tarball (which nests a single top-level
@@ -210,7 +240,14 @@ func (b *Builder) materialize(archive []byte) (string, error) {
 				os.RemoveAll(contextDir)
 				return "", err
 			}
-			file, err := os.OpenFile(filepath.Join(contextDir, clean), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+			// Git tracks only regular files and the owner executable bit.
+			// Docker copies their mode into the image, including read access
+			// required by the unprivileged application runtime.
+			mode := os.FileMode(0644)
+			if header.Mode&0100 != 0 {
+				mode = 0755
+			}
+			file, err := os.OpenFile(filepath.Join(contextDir, clean), os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 			if err != nil {
 				os.RemoveAll(contextDir)
 				return "", err

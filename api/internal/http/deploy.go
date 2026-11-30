@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -30,7 +31,9 @@ type deployHandler struct {
 }
 
 func newDeployHandler(store *deploy.Store, ids *identity.Store, engine *core.Engine, hub *routing.Hub, routes *runtime.Store) *deployHandler {
-	return &deployHandler{store: store, ids: ids, engine: engine, hub: hub, routes: routes}
+	h := &deployHandler{store: store, ids: ids, engine: engine, hub: hub, routes: routes}
+	store.SetRouteCheck(h.probeCandidate)
+	return h
 }
 
 func (h *deployHandler) authorize(w http.ResponseWriter, r *http.Request, projectID string, perm identity.Permission) (identity.Principal, bool) {
@@ -157,7 +160,10 @@ func (h *deployHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range items {
-		h.store.SyncDeploymentState(r.Context(), &items[i])
+		if err := h.store.SyncDeploymentState(r.Context(), &items[i]); err != nil {
+			deployError(w, err)
+			return
+		}
 	}
 	apierr.WriteJSON(w, http.StatusOK, items)
 }
@@ -167,7 +173,10 @@ func (h *deployHandler) Get(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	h.store.SyncDeploymentState(r.Context(), &deployment)
+	if err := h.store.SyncDeploymentState(r.Context(), &deployment); err != nil {
+		deployError(w, err)
+		return
+	}
 	revisions, _ := h.store.ListRevisions(r.Context(), deployment.ID)
 	builds, _ := h.store.ListBuilds(r.Context(), deployment.ID, 10)
 	var workload any
@@ -379,53 +388,103 @@ func (h *deployHandler) ProxyDeployment(w http.ResponseWriter, r *http.Request) 
 		deployError(w, err)
 		return
 	}
-	if h.engine == nil || h.routes == nil {
+	if h.engine == nil {
 		apierr.WriteError(w, http.StatusServiceUnavailable, "proxy_unavailable", "service routing is unavailable")
 		return
 	}
+	// Active traffic remains independent of a candidate's readiness probe.
+	if deployment.CurrentRevision == 0 {
+		if err := h.store.SyncDeploymentState(r.Context(), &deployment); err != nil {
+			deployError(w, err)
+			return
+		}
+	}
 	rev, err := h.store.GetRevision(r.Context(), deployment.ID, deployment.CurrentRevision)
 	if err != nil || rev.WorkloadID == "" {
-		apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "no runtime workload for this revision")
-		return
-	}
-	route, err := h.routes.RouteLookup(r.Context(), rev.WorkloadID)
-	if err != nil || route.ProjectID != projectID {
-		apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "the deployment service has no live route")
+		apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "no active runtime workload")
 		return
 	}
 	item, err := h.engine.Repo.Get(r.Context(), rev.WorkloadID)
-	if err != nil || !liveServiceRoute(route, item, time.Now()) {
-		apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "the service assignment is no longer live")
+	if err != nil || item.ProjectID != projectID {
+		apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "the deployment workload is unavailable")
 		return
 	}
-	transport := &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 60 * time.Second}
-	host := "kamui-service"
-	if route.WorkerID == core.LocalWorker {
+	host, transport, err := h.deploymentTransport(r.Context(), item)
+	if err != nil {
+		apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "the deployment service has no reachable live route")
+		return
+	}
+	defer transport.CloseIdleConnections()
+	proxyService(w, r, host, transport)
+}
+
+func (h *deployHandler) probeCandidate(ctx context.Context, item core.Workload) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	host, transport, err := h.deploymentTransport(ctx, item)
+	if err != nil {
+		return err
+	}
+	defer transport.CloseIdleConnections()
+	target := url.URL{Scheme: "http", Host: host, Path: "/"}
+	if item.Submission.HealthCheck != nil {
+		target.Path = item.Submission.HealthCheck.Path
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New("deployment readiness request did not return 2xx")
+	}
+	return nil
+}
+
+func (h *deployHandler) deploymentTransport(ctx context.Context, item core.Workload) (string, *http.Transport, error) {
+	a := item.Assignment
+	check := item.Submission.HealthCheck
+	now := time.Now()
+	if h.engine == nil || item.State != core.Running || item.CancelRequested || item.Submission.Service != "deploy" ||
+		a == nil || a.Attempt != item.Attempt || !a.LeaseUntil.After(now) {
+		return "", nil, errors.New("deployment assignment is no longer live")
+	}
+	transport := &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 60 * time.Second,
+		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
+	if a.WorkerID == core.LocalWorker {
+		if check == nil || check.Kind != "http" {
+			return "", nil, errors.New("deployment has no HTTP readiness configuration")
+		}
 		resolver, ok := h.engine.Executor.(ContainerResolver)
 		if !ok {
-			apierr.WriteError(w, http.StatusServiceUnavailable, "proxy_unavailable", "local service resolver is unavailable")
-			return
+			return "", nil, errors.New("local service resolver unavailable")
 		}
-		addr, err := resolver.ContainerServiceAddress(r.Context(), route.WorkloadID, route.Attempt)
+		addr, err := resolver.ContainerServiceAddress(ctx, item.ID, item.Attempt)
 		if err != nil {
-			apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "local service is unreachable")
-			return
+			return "", nil, err
 		}
-		host = net.JoinHostPort(addr, strconv.Itoa(route.Port))
-	} else {
-		if h.hub == nil || h.hub.Get(route.WorkerID) == nil {
-			apierr.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "the assigned worker has no live tunnel")
-			return
-		}
-		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			tunnel := h.hub.Get(route.WorkerID)
-			if tunnel == nil {
-				return nil, routing.ErrTunnelClosed
-			}
-			return tunnel.DialContext(ctx, route.WorkloadID, route.Fence, route.Port)
-		}
+		return net.JoinHostPort(addr, strconv.Itoa(check.Port)), transport, nil
 	}
-	proxyService(w, r, host, transport)
+	if h.routes == nil || h.hub == nil {
+		return "", nil, errors.New("worker service routing unavailable")
+	}
+	route, err := h.routes.RouteLookup(ctx, item.ID)
+	if err != nil || route.Kind != "http" || !liveServiceRoute(route, item, now) ||
+		(check != nil && route.Port != check.Port) {
+		return "", nil, errors.New("no live deployment route")
+	}
+	tunnel := h.hub.Get(route.WorkerID)
+	if tunnel == nil {
+		return "", nil, routing.ErrTunnelClosed
+	}
+	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return tunnel.DialContext(ctx, item.ID, a.Fence, route.Port)
+	}
+	return "kamui-service", transport, nil
 }
 
 func (h *deployHandler) CreateWebhook(w http.ResponseWriter, r *http.Request) {
