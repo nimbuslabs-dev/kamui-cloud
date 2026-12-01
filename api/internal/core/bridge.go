@@ -25,6 +25,9 @@ type bridgeInput struct {
 // BridgeHandler runs on the private Workspace Manager network, behind its bearer middleware.
 func BridgeHandler(executor Executor) http.Handler {
 	mux := http.NewServeMux()
+	if postgres, ok := executor.(postgresRecoveryExecutor); ok {
+		registerPostgresBridge(mux, postgres)
+	}
 	if volumeBackend, ok := executor.(bridgeVolumeBackend); ok {
 		registerVolumeBridge(mux, volumeBackend)
 	}

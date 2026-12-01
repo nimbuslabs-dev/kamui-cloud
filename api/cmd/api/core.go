@@ -126,6 +126,7 @@ func openCore(ctx context.Context, cfg *config.Config) (*core.Engine, *identity.
 	}
 	deployStore := deploy.NewStore(store.DB(), idStore, store, builder)
 	opsStore := ops.NewStore(store.DB(), store)
+	opsStore.SetPostgresRecovery(executor, engine.EnvResolver, cfg.Token)
 
 	// Create object storage backend - use S3 if configured, otherwise local
 	var objBackend objectstore.Backend = &objectstore.LocalBackend{Root: storageRoot}

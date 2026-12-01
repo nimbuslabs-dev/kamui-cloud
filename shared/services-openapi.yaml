@@ -385,7 +385,7 @@ paths:
                 checkpoint_resume:
                   type: boolean
                   default: false
-                  description: The image understands KAMUI_CHECKPOINT_PATH and KAMUI_CHECKPOINT_STEP when continuing from a checkpoint.
+                  description: The image uses a repository digest and understands KAMUI_CHECKPOINT_PATH and KAMUI_CHECKPOINT_STEP when continuing from a checkpoint.
                 placement: { type: string }
                 worker_id: { type: string }
                 timeout_seconds: { type: integer }
@@ -672,7 +672,7 @@ paths:
               properties:
                 name: { type: string }
                 engine: { type: string, enum: [postgres] }
-                version: { type: string }
+                version: { type: string, enum: ['17'], default: '17' }
       responses:
         '201': { description: Created and scheduled }
         default: { $ref: '#/components/responses/Error' }
@@ -709,6 +709,17 @@ paths:
       responses:
         '202': { description: Stopping }
         default: { $ref: '#/components/responses/Error' }
+  /v1/projects/{id}/databases/{db}/start:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: db, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: startDatabase
+      description: Requires project workload write permission and a stopped database with a verified volume on its original coordinator Docker engine.
+      responses:
+        '202': { description: Starting on the original volume }
+        '409': { description: Existing workload is active or the original volume needs recovery }
+        default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/databases/{db}/backup:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -716,11 +727,11 @@ paths:
     post:
       operationId: backupDatabase
       description: >
-        Creates a PostgreSQL custom-format dump (pg_dump -Fc) of the database.
-        Returns the dump as binary application/octet-stream.
+        Exports a signed project archive containing a SHA-256-verified PostgreSQL 17
+        custom-format dump. Requires a healthy database on the coordinator Docker engine.
       responses:
         '200':
-          description: Binary dump
+          description: Signed recovery archive
           content:
             application/octet-stream: { schema: { type: string, format: binary } }
         default: { $ref: '#/components/responses/Error' }
@@ -731,22 +742,28 @@ paths:
     post:
       operationId: restoreDatabase
       description: >
-        Restores a PostgreSQL custom-format dump (pg_restore -Fc) into the database.
-        By default, restores to an ISOLATED new database named restore_<name>_<timestamp>
-        and verifies the restore. This is NON-DESTRUCTIVE and safe for production.
-        To overwrite the existing database (DESTRUCTIVE), pass ?force=true as a system administrator.
-      parameters:
-        - name: force
-          in: query
-          schema: { type: boolean, default: false }
-          description: "Overwrite the existing database (requires system admin)"
+        Accepts a signed archive from a different PostgreSQL 17 instance in the
+        same project. Verify the archive against the same coordinator key and
+        restore into a new database on the selected destination instance.
+        Destructive restore is disabled. The dump limit is 128 MiB.
       requestBody:
         required: true
         content:
           application/octet-stream: { schema: { type: string, format: binary } }
       responses:
-        '200': { description: Restored successfully }
-        '403': { description: Force restore requires system admin }
+        '200':
+          description: Restored successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [database_id, restored_database]
+                properties:
+                  database_id: { type: string }
+                  restored_database: { type: string }
+        '400': { description: Invalid archive, same source and destination, or destructive restore requested }
+        '413': { description: Archive too large }
+        '503': { description: No supported live database assignment }
         default: { $ref: '#/components/responses/Error' }
   /v1/drop/transfers:
     post:

@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strconv"
 	"time"
 
@@ -102,6 +102,7 @@ func (h *servicesHandler) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/projects/{id}/databases", h.CreateDatabase)
 	mux.HandleFunc("GET /v1/projects/{id}/databases/{db}", h.GetDatabase)
 	mux.HandleFunc("POST /v1/projects/{id}/databases/{db}/stop", h.StopDatabase)
+	mux.HandleFunc("POST /v1/projects/{id}/databases/{db}/start", h.StartDatabase)
 	mux.HandleFunc("POST /v1/projects/{id}/databases/{db}/backup", h.BackupDatabase)
 	mux.HandleFunc("POST /v1/projects/{id}/databases/{db}/restore", h.RestoreDatabase)
 	mux.HandleFunc("DELETE /v1/projects/{id}/databases/{db}", h.DeleteDatabase)
@@ -137,14 +138,16 @@ func (h *servicesHandler) authorize(w http.ResponseWriter, r *http.Request, proj
 
 func servicesError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ops.ErrDatabaseUnavailable):
+		apierr.WriteError(w, http.StatusServiceUnavailable, "database_unavailable", err.Error())
 	case errors.Is(err, backup.ErrBusy):
 		apierr.WriteError(w, http.StatusTooManyRequests, "backup_busy", err.Error())
 	case errors.Is(err, core.ErrBackupVolumeNotFound), errors.Is(err, objectstore.ErrNotFound), errors.Is(err, backup.ErrNotFound),
 		errors.Is(err, ml.ErrNotFound), errors.Is(err, ops.ErrNotFound), errors.Is(err, drop.ErrNotFound):
 		apierr.WriteError(w, http.StatusNotFound, "not_found", "resource not found")
-	case errors.Is(err, backup.ErrConflict), errors.Is(err, core.ErrBackupVolumeConflict), errors.Is(err, core.ErrBackupVolumeLocality), errors.Is(err, objectstore.ErrConflict), errors.Is(err, ml.ErrConflict), errors.Is(err, drop.ErrConflict):
+	case errors.Is(err, backup.ErrConflict), errors.Is(err, core.ErrBackupVolumeConflict), errors.Is(err, core.ErrBackupVolumeLocality), errors.Is(err, objectstore.ErrConflict), errors.Is(err, ml.ErrConflict), errors.Is(err, ops.ErrConflict), errors.Is(err, drop.ErrConflict):
 		apierr.WriteError(w, http.StatusConflict, "conflict", err.Error())
-	case errors.Is(err, objectstore.ErrTooLarge), errors.Is(err, drop.ErrTooLarge), errors.Is(err, backup.ErrTooBig):
+	case errors.Is(err, objectstore.ErrTooLarge), errors.Is(err, drop.ErrTooLarge), errors.Is(err, backup.ErrTooBig), errors.Is(err, ops.ErrDatabaseTooLarge):
 		apierr.WriteError(w, http.StatusRequestEntityTooLarge, "too_large", err.Error())
 	case errors.Is(err, backup.ErrNotImplemented), errors.Is(err, objectstore.ErrBackupImportUnavailable), errors.Is(err, ml.ErrResumeUnsupported):
 		apierr.WriteError(w, http.StatusNotImplemented, "not_implemented", err.Error())
@@ -1149,6 +1152,23 @@ func (h *servicesHandler) StopDatabase(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 
+func (h *servicesHandler) StartDatabase(w http.ResponseWriter, r *http.Request) {
+	projectID, id := r.PathValue("id"), r.PathValue("db")
+	p, ok := h.authorize(w, r, projectID, identity.PermWorkloadWrite)
+	if !ok {
+		return
+	}
+	item, err := h.ops.StartDatabase(r.Context(), projectID, id, p.User.ID)
+	if err != nil {
+		servicesError(w, err)
+		return
+	}
+	if h.ids != nil {
+		_ = h.ids.RecordAudit(r.Context(), p.User.ID, projectID, "database.start", "database", id, "success", "")
+	}
+	apierr.WriteJSON(w, http.StatusAccepted, item)
+}
+
 func (h *servicesHandler) DeleteDatabase(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("id")
 	p, ok := h.authorize(w, r, projectID, identity.PermWorkloadWrite)
@@ -1165,7 +1185,7 @@ func (h *servicesHandler) DeleteDatabase(w http.ResponseWriter, r *http.Request)
 	apierr.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// BackupDatabase creates a PostgreSQL dump and returns it as binary data.
+// BackupDatabase returns a verified Kamui PostgreSQL recovery archive.
 func (h *servicesHandler) BackupDatabase(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("id")
 	p, ok := h.authorize(w, r, projectID, identity.PermWorkloadRead)
@@ -1173,8 +1193,23 @@ func (h *servicesHandler) BackupDatabase(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	dbID := r.PathValue("db")
-	var buf bytes.Buffer
-	if err := h.ops.DatabaseBackup(r.Context(), projectID, dbID, &buf); err != nil {
+	file, err := os.CreateTemp("", "kamui-pg-response-*")
+	if err != nil {
+		servicesError(w, err)
+		return
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err := h.ops.DatabaseBackup(r.Context(), projectID, dbID, file); err != nil {
+		servicesError(w, err)
+		return
+	}
+	size, err := file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		servicesError(w, err)
+		return
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		servicesError(w, err)
 		return
 	}
@@ -1182,38 +1217,41 @@ func (h *servicesHandler) BackupDatabase(w http.ResponseWriter, r *http.Request)
 		_ = h.ids.RecordAudit(r.Context(), p.User.ID, projectID, "database.backup", "database", dbID, "success", "")
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s.dump\"", dbID))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s.kamui-pg\"", dbID))
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	if _, err := io.Copy(w, file); err != nil && r.Context().Err() == nil {
+		slog.Warn("stream database backup response", "database", dbID, "error", err)
+	}
 }
 
-// RestoreDatabase restores a PostgreSQL dump from the request body.
-// By default, restores to an isolated database. Use ?force=true to overwrite the existing database (requires explicit authorization).
+// RestoreDatabase loads a signed project archive into a fresh database on a
+// different managed PostgreSQL instance.
 func (h *servicesHandler) RestoreDatabase(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("id")
 	p, ok := h.authorize(w, r, projectID, identity.PermWorkloadWrite)
 	if !ok {
 		return
 	}
-	dbID := r.PathValue("db")
-	force := false
-	if r.URL.Query().Get("force") == "true" {
-		// Force restore requires explicit admin authorization
-		if p.User.IsSystemAdmin {
-			force = true
-		} else {
-			servicesError(w, fmt.Errorf("%w: force restore requires system administrator authorization", identity.ErrForbidden))
-			return
-		}
+	if r.URL.Query().Get("force") != "" {
+		apierr.WriteError(w, http.StatusBadRequest, "invalid_request", "destructive restore is disabled; select a different managed instance")
+		return
 	}
-	if err := h.ops.DatabaseRestore(r.Context(), projectID, dbID, r.Body, force); err != nil {
+	dbID := r.PathValue("db")
+	destination, err := h.ops.DatabaseRestore(r.Context(), projectID, dbID, http.MaxBytesReader(w, r.Body, ops.MaxPostgresArchive+4096))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		servicesError(w, ops.ErrDatabaseTooLarge)
+		return
+	}
+	if err != nil {
 		servicesError(w, err)
 		return
 	}
 	if h.ids != nil {
-		_ = h.ids.RecordAudit(r.Context(), p.User.ID, projectID, "database.restore", "database", dbID, "success", "")
+		_ = h.ids.RecordAudit(r.Context(), p.User.ID, projectID, "database.restore", "database", dbID, "success", destination)
 	}
-	apierr.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "force": force})
+	apierr.WriteJSON(w, http.StatusOK, map[string]any{"database_id": dbID, "restored_database": destination})
 }
 
 // --- Backup restore handlers ----------------------------------------------------

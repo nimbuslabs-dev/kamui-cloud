@@ -9,8 +9,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -35,12 +33,16 @@ var (
 )
 
 type Store struct {
-	db   *sql.DB
-	core *core.Store
+	db            *sql.DB
+	core          *core.Store
+	postgres      postgresBackend
+	resolveEnv    func(context.Context, string, map[string]string) (map[string]string, error)
+	databaseKey   string
+	databaseSlots chan struct{}
 }
 
 func NewStore(db *sql.DB, coreStore *core.Store) *Store {
-	return &Store{db: db, core: coreStore}
+	return &Store{db: db, core: coreStore, databaseSlots: make(chan struct{}, 2)}
 }
 
 // --- Project quotas ------------------------------------------------------------
@@ -186,17 +188,21 @@ type AlertRule struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-var validAlertKinds = map[string]bool{
-	"worker_offline": true, "service_unhealthy": true, "deployment_failed": true,
-	"workload_failed": true, "storage_threshold": true, "quota_exceeded": true, "job_timeout": true,
-}
-
 func (s *Store) CreateAlertRule(ctx context.Context, projectID, kind, target string, threshold int, webhookURL, actor string) (AlertRule, error) {
-	if !validAlertKinds[kind] {
-		return AlertRule{}, fmt.Errorf("%w: unknown alert kind", ErrBadInput)
+	if kind != serviceHealthAlertKind {
+		return AlertRule{}, fmt.Errorf("%w: the supported alert kind is service_unhealthy", ErrBadInput)
 	}
-	if webhookURL != "" && !validWebhookURL(webhookURL) {
-		return AlertRule{}, fmt.Errorf("%w: webhook must be an https URL", ErrBadInput)
+	if threshold != 0 || webhookURL != "" {
+		return AlertRule{}, fmt.Errorf("%w: service health rules use the workload probe and record events locally", ErrBadInput)
+	}
+	if target != "" {
+		workload, err := s.core.Get(ctx, target)
+		if errors.Is(err, core.ErrNotFound) || (err == nil && (workload.ProjectID != projectID || workload.Submission.Kind != "service")) {
+			return AlertRule{}, ErrNotFound
+		}
+		if err != nil {
+			return AlertRule{}, err
+		}
 	}
 	id := newAlertID()
 	now := time.Now().UTC().UnixNano()
@@ -206,10 +212,6 @@ func (s *Store) CreateAlertRule(ctx context.Context, projectID, kind, target str
 		return AlertRule{}, err
 	}
 	return s.GetAlertRule(ctx, id)
-}
-
-func validWebhookURL(raw string) bool {
-	return strings.HasPrefix(raw, "https://") && len(raw) < 2048 && !strings.ContainsAny(raw, "\r\n")
 }
 
 func (s *Store) GetAlertRule(ctx context.Context, id string) (AlertRule, error) {
@@ -228,9 +230,9 @@ func (s *Store) GetAlertRule(ctx context.Context, id string) (AlertRule, error) 
 
 func (s *Store) ListAlertRules(ctx context.Context, projectID string) ([]AlertRule, error) {
 	args := []any{}
-	query := "SELECT id,project_id,kind,target,threshold,webhook_url,enabled,created_by,created_at FROM alert_rules"
+	query := "SELECT id,project_id,kind,target,threshold,webhook_url,enabled,created_by,created_at FROM alert_rules WHERE enabled=1"
 	if projectID != "" {
-		query += " WHERE project_id=? OR project_id=''"
+		query += " AND (project_id=? OR project_id='')"
 		args = append(args, projectID)
 	}
 	query += " ORDER BY created_at DESC LIMIT 100"
@@ -254,14 +256,27 @@ func (s *Store) ListAlertRules(ctx context.Context, projectID string) ([]AlertRu
 }
 
 func (s *Store) DeleteAlertRule(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, "DELETE FROM alert_rules WHERE id=?", id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if count, _ := result.RowsAffected(); count == 0 {
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "UPDATE alert_rules SET enabled=0 WHERE id=? AND enabled=1", id)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `UPDATE alert_events SET state='resolved',resolved_at=?
+		WHERE rule_id=? AND state='firing' AND resolved_at IS NULL`, time.Now().UTC().UnixNano(), id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type AlertEvent struct {
@@ -397,6 +412,15 @@ func (s *Store) CreateDatabase(ctx context.Context, projectID, name, engine, ver
 	if !ok {
 		return Database{}, fmt.Errorf("%w: engine %s is not supported yet", ErrBadInput, engine)
 	}
+	if version == "" {
+		version = "17"
+	}
+	if engine == "postgres" && version != "17" {
+		return Database{}, fmt.Errorf("%w: supported PostgreSQL version is 17", ErrBadInput)
+	}
+	if len(name) > 51 {
+		return Database{}, fmt.Errorf("%w: managed database names must fit secret and volume names", ErrBadInput)
+	}
 	volume := "kamui-db-" + name
 	submission := core.Submission{
 		Service: "store",
@@ -419,6 +443,12 @@ func (s *Store) CreateDatabase(ctx context.Context, projectID, name, engine, ver
 		submission.Resources.MemoryBytes = 512 << 20
 	}
 	submission.SetScope(projectID, actor)
+	if s.resolveEnv != nil {
+		resolved, err := s.resolveEnv(ctx, projectID, map[string]string{"POSTGRES_PASSWORD": submission.Env["POSTGRES_PASSWORD"]})
+		if err != nil || resolved["POSTGRES_PASSWORD"] == "" {
+			return Database{}, fmt.Errorf("%w: set the database's project-scoped password secret before creation", ErrBadInput)
+		}
+	}
 	if engine == "postgres" {
 		submission.MarkManagedInfra([]string{"/run/postgresql:rw,nosuid,nodev,size=16m,mode=0770,uid=70,gid=70"})
 		submission.ManagedCaps = []string{"CHOWN", "FOWNER", "DAC_OVERRIDE", "SETUID", "SETGID"}
@@ -426,21 +456,25 @@ func (s *Store) CreateDatabase(ctx context.Context, projectID, name, engine, ver
 	if err := submission.Normalize(); err != nil {
 		return Database{}, fmt.Errorf("%w: %v", ErrBadInput, err)
 	}
-	workload, _, err := s.core.SubmitForProjectAs(ctx, projectID, actor, submission, "db:"+name)
+	workload, created, err := s.core.SubmitForProjectWith(ctx, projectID, actor, submission, "db:"+name, func(tx *sql.Tx, w core.Workload) error {
+		id := "db-" + strings.TrimPrefix(w.ID, "wl-")
+		now := w.CreatedAt.UnixNano()
+		_, err := tx.ExecContext(ctx,
+			"INSERT INTO databases(id,project_id,name,engine,version,image,workload_id,volume,state,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'starting',?,?,?)",
+			id, projectID, name, engine, version, image, w.ID, volume, actor, now, now)
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, core.ErrConflict) {
 			return Database{}, fmt.Errorf("%w: a database with this name exists in the project", ErrConflict)
 		}
 		return Database{}, err
 	}
-	now := time.Now().UTC().UnixNano()
-	id := "db-" + strings.TrimPrefix(workload.ID, "wl-")
-	if _, err := s.db.ExecContext(ctx,
-		"INSERT INTO databases(id,project_id,name,engine,version,image,workload_id,volume,state,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'starting',?,?,?)",
-		id, projectID, name, engine, version, image, workload.ID, volume, actor, now, now); err != nil {
-		return Database{}, err
+	item, err := s.GetDatabase(ctx, projectID, "db-"+strings.TrimPrefix(workload.ID, "wl-"))
+	if !created && errors.Is(err, ErrNotFound) {
+		return Database{}, fmt.Errorf("%w: this name has a prior workload. Choose a new database name", ErrConflict)
 	}
-	return s.GetDatabase(ctx, projectID, id)
+	return item, err
 }
 
 func ptr(hc core.HealthCheck) *core.HealthCheck { return &hc }
@@ -530,160 +564,78 @@ func (s *Store) StopDatabase(ctx context.Context, projectID, id string) error {
 	}
 }
 
-func (s *Store) DeleteDatabase(ctx context.Context, projectID, id string) error {
-	if _, err := s.GetDatabase(ctx, projectID, id); err != nil {
-		return err
+// StartDatabase starts a new workload on the already recorded volume after a
+// previous workload has stopped. The service ID and volume name stay stable.
+func (s *Store) StartDatabase(ctx context.Context, projectID, id, actor string) (Database, error) {
+	db, err := s.GetDatabase(ctx, projectID, id)
+	if err != nil {
+		return Database{}, err
 	}
-	_ = s.StopDatabase(ctx, projectID, id)
-	result, err := s.db.ExecContext(ctx, "DELETE FROM databases WHERE id=? AND project_id=?", id, projectID)
+	old, err := s.core.Get(ctx, db.WorkloadID)
+	if err != nil {
+		return Database{}, err
+	}
+	if old.ProjectID != projectID || !old.Submission.ManagedInfra || old.Submission.Service != "store" ||
+		len(old.Submission.Volumes) != 1 || old.Submission.Volumes[0].Name != db.Volume {
+		return Database{}, ErrNotFound
+	}
+	if !old.State.Terminal() {
+		return Database{}, fmt.Errorf("%w: wait for the current database workload to stop", ErrConflict)
+	}
+	var worker, engine string
+	err = s.db.QueryRowContext(ctx, "SELECT worker_id,engine_id FROM volume_placements WHERE project_id=? AND name=?", projectID, db.Volume).Scan(&worker, &engine)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (worker != core.LocalWorker || engine == "")) {
+		return Database{}, fmt.Errorf("%w: recover the original managed volume before starting this database", ErrConflict)
+	}
+	if err != nil {
+		return Database{}, err
+	}
+	spec := old.Submission
+	spec.SetScope(projectID, actor)
+	spec.Placement, spec.WorkerID = "manual", core.LocalWorker
+	if err := spec.Normalize(); err != nil {
+		return Database{}, err
+	}
+	_, _, err = s.core.SubmitForProjectWith(ctx, projectID, actor, spec, "db-start:"+old.ID, func(tx *sql.Tx, w core.Workload) error {
+		res, err := tx.ExecContext(ctx, `UPDATE databases SET workload_id=?,state='starting',reason='',updated_at=?
+			WHERE id=? AND project_id=? AND workload_id=?`, w.ID, w.CreatedAt.UnixNano(), id, projectID, old.ID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err == nil && n != 1 {
+			return ErrConflict
+		}
+		return err
+	})
+	if err != nil {
+		return Database{}, err
+	}
+	return s.GetDatabase(ctx, projectID, id)
+}
+
+func (s *Store) DeleteDatabase(ctx context.Context, projectID, id string) error {
+	db, err := s.GetDatabase(ctx, projectID, id)
 	if err != nil {
 		return err
 	}
-	if count, _ := result.RowsAffected(); count == 0 {
+	w, err := s.core.Get(ctx, db.WorkloadID)
+	if err != nil {
+		return err
+	}
+	if !w.State.Terminal() {
+		return fmt.Errorf("%w: stop the database and wait for the workload to finish before deleting its record", ErrConflict)
+	}
+	result, err := s.db.ExecContext(ctx, "DELETE FROM databases WHERE id=? AND project_id=? AND workload_id=?", id, projectID, w.ID)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
 		return ErrNotFound
 	}
-	return nil
-}
-
-// DatabaseBackup creates a PostgreSQL dump using pg_dump.
-// The dump is written to the provided writer.
-func (s *Store) DatabaseBackup(ctx context.Context, projectID, databaseID string, w io.Writer) error {
-	database, err := s.GetDatabase(ctx, projectID, databaseID)
-	if err != nil {
-		return err
-	}
-	if database.Engine != "postgres" {
-		return fmt.Errorf("%w: only PostgreSQL databases support native backup", ErrBadInput)
-	}
-	if database.WorkloadID == "" {
-		return fmt.Errorf("%w: database workload not found", ErrNotFound)
-	}
-	// Get the workload to find the container
-	workload, err := s.core.Get(ctx, database.WorkloadID)
-	if err != nil {
-		return err
-	}
-	if workload.Assignment == nil || workload.Assignment.RuntimeID == "" {
-		return fmt.Errorf("%w: database container not running", ErrBadInput)
-	}
-	// Get the password from the workload's environment
-	var password string
-	for k, v := range workload.Submission.Env {
-		if k == "POSTGRES_PASSWORD" {
-			password = v
-			break
-		}
-	}
-	if password == "" {
-		return fmt.Errorf("%w: database password not found in workload environment", ErrNotFound)
-	}
-	// Use docker exec to run pg_dump
-	cmd := exec.CommandContext(ctx, "docker", "exec",
-		"-e", "PGPASSWORD="+password,
-		workload.Assignment.RuntimeID,
-		"pg_dump", "-Fc", "-d", database.Name, "-U", "postgres",
-	)
-	cmd.Stdout = w
-	cmd.Stderr = io.Discard
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pg_dump failed: %w", err)
-	}
-	return nil
-}
-
-// DatabaseRestore restores a PostgreSQL dump using pg_restore.
-// The dump is read from the provided reader.
-// By default, restores to a NEW isolated database (never overwrites existing data).
-// Use the 'force' option with explicit confirmation to overwrite the existing database.
-func (s *Store) DatabaseRestore(ctx context.Context, projectID, databaseID string, r io.Reader, force bool) error {
-	database, err := s.GetDatabase(ctx, projectID, databaseID)
-	if err != nil {
-		return err
-	}
-	if database.Engine != "postgres" {
-		return fmt.Errorf("%w: only PostgreSQL databases support native restore", ErrBadInput)
-	}
-	if database.WorkloadID == "" {
-		return fmt.Errorf("%w: database workload not found", ErrNotFound)
-	}
-	workload, err := s.core.Get(ctx, database.WorkloadID)
-	if err != nil {
-		return err
-	}
-	if workload.Assignment == nil || workload.Assignment.RuntimeID == "" {
-		return fmt.Errorf("%w: database container not running", ErrBadInput)
-	}
-	// Get the password
-	var password string
-	for k, v := range workload.Submission.Env {
-		if k == "POSTGRES_PASSWORD" {
-			password = v
-			break
-		}
-	}
-	if password == "" {
-		return fmt.Errorf("%w: database password not found in workload environment", ErrNotFound)
-	}
-
-	if force {
-		// Explicit destructive restore against the existing database
-		cmd := exec.CommandContext(ctx, "docker", "exec",
-			"-i", // stdin
-			"-e", "PGPASSWORD="+password,
-			workload.Assignment.RuntimeID,
-			"pg_restore", "-Fc", "-c", "-d", database.Name, "-U", "postgres",
-		)
-		cmd.Stdin = r
-		cmd.Stderr = io.Discard
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("pg_restore failed: %w", err)
-		}
-		return nil
-	}
-
-	// Default: restore to a NEW isolated database
-	// Create a temporary database name for isolated restore
-	isolatedDBName := fmt.Sprintf("restore_%s_%d", database.Name, time.Now().UnixNano())
-
-	// Create the isolated database
-	createCmd := exec.CommandContext(ctx, "docker", "exec",
-		"-e", "PGPASSWORD="+password,
-		workload.Assignment.RuntimeID,
-		"psql", "-U", "postgres", "-c", fmt.Sprintf("CREATE DATABASE %s", isolatedDBName),
-	)
-	if err := createCmd.Run(); err != nil {
-		return fmt.Errorf("failed to create isolated restore database: %w", err)
-	}
-
-	// Restore into the isolated database
-	restoreCmd := exec.CommandContext(ctx, "docker", "exec",
-		"-i",
-		"-e", "PGPASSWORD="+password,
-		workload.Assignment.RuntimeID,
-		"pg_restore", "-Fc", "-d", isolatedDBName, "-U", "postgres",
-	)
-	restoreCmd.Stdin = r
-	restoreCmd.Stderr = io.Discard
-	if err := restoreCmd.Run(); err != nil {
-		// Cleanup on failure
-		dropCmd := exec.CommandContext(context.Background(), "docker", "exec",
-			"-e", "PGPASSWORD="+password,
-			workload.Assignment.RuntimeID,
-			"psql", "-U", "postgres", "-c", fmt.Sprintf("DROP DATABASE IF EXISTS %s", isolatedDBName),
-		)
-		_ = dropCmd.Run()
-		return fmt.Errorf("pg_restore to isolated database failed: %w", err)
-	}
-
-	// Verify the restore by checking table count
-	verifyCmd := exec.CommandContext(ctx, "docker", "exec",
-		"-e", "PGPASSWORD="+password,
-		workload.Assignment.RuntimeID,
-		"psql", "-U", "postgres", "-d", isolatedDBName, "-c", "SELECT count(*) FROM pg_tables WHERE schemaname='public'",
-	)
-	if _, err = verifyCmd.Output(); err != nil {
-		return fmt.Errorf("failed to verify restore: %w", err)
-	}
-
 	return nil
 }

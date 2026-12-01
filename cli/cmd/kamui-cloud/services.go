@@ -641,11 +641,13 @@ func (a *app) databaseCommand() *cobra.Command {
 			if engine == "" {
 				return failure(2, "usage", "--engine is required (postgres)")
 			}
-			body := map[string]any{"name": args[0], "engine": engine}
+			version, _ := cmd.Flags().GetString("version")
+			body := map[string]any{"name": args[0], "engine": engine, "version": version}
 			return a.serviceSend(cmd, "POST", svcProjectPath("/databases"), body)
 		},
 	}
 	dbCreate.Flags().String("engine", "postgres", "Database engine")
+	dbCreate.Flags().String("version", "17", "PostgreSQL major version")
 	group.AddCommand(dbCreate)
 	group.AddCommand(&cobra.Command{
 		Use: "list", Short: "List databases", Args: usageArgs(cobra.NoArgs),
@@ -672,67 +674,25 @@ func (a *app) databaseCommand() *cobra.Command {
 		},
 	})
 	group.AddCommand(&cobra.Command{
-		Use: "restart DB", Short: "Restart is stop + start; restart is not yet implemented",
-		Args: usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return failure(4, "not_implemented", "database restart reuses stop and start; not yet wired")
-		},
-	})
-	group.AddCommand(&cobra.Command{
-		Use: "backup DB [--output FILE]", Short: "Create a PostgreSQL dump of the database",
-		Args: usageArgs(cobra.ExactArgs(1)),
+		Use: "start DB", Short: "Start a stopped database on its original managed volume", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			output, _ := cmd.Flags().GetString("output")
-			client, err := a.client()
-			if err != nil {
-				return err
-			}
-			// Use raw request to get binary dump
-			data, err := client.rawRequest(cmd.Context(), "POST",
-				svcProjectPath("/databases/"+args[0]+"/backup"), nil)
-			if err != nil {
-				return err
-			}
-			if output != "" {
-				return os.WriteFile(output, data, 0600)
-			}
-			_, err = cmd.OutOrStdout().Write(data)
-			return err
+			return a.serviceSend(cmd, "POST", svcProjectPath("/databases/"+args[0]+"/start"), map[string]any{})
 		},
 	})
+	backup := &cobra.Command{
+		Use: "backup DB [--output FILE]", Short: "Download a verified PostgreSQL recovery archive",
+		Args: usageArgs(cobra.ExactArgs(1)), RunE: a.databaseBackup,
+	}
+	backup.Flags().String("output", "", "Write to a new file (default stdout)")
+	group.AddCommand(backup)
+	restore := &cobra.Command{
+		Use: "restore DESTINATION_DB [--input FILE]", Short: "Restore a verified archive on a different managed PostgreSQL instance",
+		Args: usageArgs(cobra.ExactArgs(1)), RunE: a.databaseRestore,
+	}
+	restore.Flags().String("input", "", "Read the recovery archive from a file (default stdin)")
+	group.AddCommand(restore)
 	group.AddCommand(&cobra.Command{
-		Use: "restore DB [--input FILE] [--force]", Short: "Restore a PostgreSQL dump into the database (defaults to isolated restore; --force overwrites existing)",
-		Args: usageArgs(cobra.ExactArgs(1)),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			input, _ := cmd.Flags().GetString("input")
-			force, _ := cmd.Flags().GetBool("force")
-			var data []byte
-			var err error
-			if input != "" {
-				data, err = os.ReadFile(input)
-			} else {
-				data, err = io.ReadAll(cmd.InOrStdin())
-			}
-			if err != nil {
-				return failure(1, "restore_failed", "cannot read the dump file")
-			}
-			client, err := a.client()
-			if err != nil {
-				return err
-			}
-			path := svcProjectPath("/databases/" + args[0] + "/restore")
-			if force {
-				path += "?force=true"
-			}
-			result, err := client.rawRequest(cmd.Context(), "POST", path, data)
-			if err != nil {
-				return err
-			}
-			return printJSON(cmd.OutOrStdout(), result, a.cloud.JSON)
-		},
-	})
-	group.AddCommand(&cobra.Command{
-		Use: "delete DB", Short: "Stop and remove a database record", Args: usageArgs(cobra.ExactArgs(1)),
+		Use: "delete DB", Short: "Remove a stopped database record while retaining its volume", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.serviceSend(cmd, "DELETE", svcProjectPath("/databases/"+args[0]), nil)
 		},
@@ -780,22 +740,24 @@ func (a *app) monitorCommand() *cobra.Command {
 	})
 	alertCreate := &cobra.Command{
 		Use:   "create",
-		Short: "Create an alert rule",
+		Short: "Create a service health alert rule",
 		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			kind, _ := cmd.Flags().GetString("kind")
 			target, _ := cmd.Flags().GetString("target")
-			threshold, _ := cmd.Flags().GetInt("threshold")
-			webhook, _ := cmd.Flags().GetString("webhook")
-			body := map[string]any{"kind": kind, "target": target, "threshold": threshold, "webhook_url": webhook}
+			body := map[string]any{"kind": kind, "target": target}
 			return a.serviceSend(cmd, "POST", svcProjectPath("/alerts"), body)
 		},
 	}
-	alertCreate.Flags().String("kind", "", "worker_offline, deployment_failed, workload_failed, storage_threshold, quota_exceeded or job_timeout")
-	alertCreate.Flags().String("target", "", "Optional target identifier")
-	alertCreate.Flags().Int("threshold", 0, "Optional threshold")
-	alertCreate.Flags().String("webhook", "", "Optional https webhook URL")
+	alertCreate.Flags().String("kind", "service_unhealthy", "Alert kind (service_unhealthy)")
+	alertCreate.Flags().String("target", "", "Optional service workload ID in this project")
 	alert.AddCommand(alertCreate)
+	alert.AddCommand(&cobra.Command{
+		Use: "events RULE", Short: "List firing and resolved events for a rule", Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.serviceSend(cmd, "GET", "/v1/alerts/"+url.PathEscape(args[0])+"/events", nil)
+		},
+	})
 	group.AddCommand(alert)
 	return group
 }

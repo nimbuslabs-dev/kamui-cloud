@@ -86,6 +86,10 @@ func main() {
 	go func() { defer close(deployDone); deployStore.RunReconciliation(ctx) }()
 	defer func() { stop(); <-deployDone }()
 
+	alertsDone := make(chan struct{})
+	go func() { defer close(alertsDone); services.Ops.RunHealthAlerts(ctx) }()
+	defer func() { stop(); <-alertsDone }()
+
 	serverErr := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

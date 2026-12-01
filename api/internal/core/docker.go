@@ -26,6 +26,7 @@ const (
 	scopeLabel    = "dev.nimbuslabs.kamui.executor-scope"
 	workloadLabel = "dev.nimbuslabs.kamui.workload"
 	attemptLabel  = "dev.nimbuslabs.kamui.attempt"
+	postgresLabel = "dev.nimbuslabs.kamui.managed-postgres"
 	maxLogBytes   = 32 << 10
 )
 
@@ -69,14 +70,15 @@ type ContainerSpec struct {
 }
 
 type ExecutionStatus struct {
-	Exists         bool      `json:"exists"`
-	ManagedVolumes bool      `json:"managed_volumes,omitempty"`
-	Started        bool      `json:"started"`
-	Running        bool      `json:"running"`
-	Unhealthy      bool      `json:"unhealthy"`
-	ExitCode       int       `json:"exit_code"`
-	StartedAt      time.Time `json:"started_at"`
-	FinishedAt     time.Time `json:"finished_at"`
+	Exists           bool      `json:"exists"`
+	ManagedVolumes   bool      `json:"managed_volumes,omitempty"`
+	Started          bool      `json:"started"`
+	Running          bool      `json:"running"`
+	Unhealthy        bool      `json:"unhealthy"`
+	ReadinessPending bool      `json:"readiness_pending,omitempty"`
+	ExitCode         int       `json:"exit_code"`
+	StartedAt        time.Time `json:"started_at"`
+	FinishedAt       time.Time `json:"finished_at"`
 }
 
 type DockerCapacity struct {
@@ -262,6 +264,13 @@ func (d *DockerExecutor) Create(ctx context.Context, ref ExecutionRef, spec Cont
 	// image default for declared managed infrastructure.
 	cfg.User = spec.RunAsUser
 	host.CapAdd = spec.CapAdd
+	if spec.RunAsUser == "" && spec.Env["POSTGRES_DB"] != "" && spec.Image == "postgres:17-alpine" {
+		cfg.Labels[postgresLabel] = "1"
+		cfg.Healthcheck = &container.HealthConfig{
+			Test:     []string{"CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"},
+			Interval: 2 * time.Second, Timeout: time.Second, Retries: 3,
+		}
+	}
 	for _, tmpfs := range spec.ExtraTmpfs {
 		parts := strings.SplitN(tmpfs, ":", 2)
 		if len(parts) == 2 {
@@ -360,7 +369,9 @@ func (d *DockerExecutor) Inspect(ctx context.Context, ref ExecutionRef) (Executi
 		Exists: true, ManagedVolumes: inspected.Config.Labels[managedVolumeMountLabel] == "1",
 		Started: state.Status != "created", Running: state.Running,
 		Unhealthy: state.Paused || state.Restarting || (state.Health != nil && state.Health.Status == container.Unhealthy),
-		ExitCode:  state.ExitCode, StartedAt: startedAt, FinishedAt: finishedAt,
+		ReadinessPending: inspected.Config.Labels[postgresLabel] == "1" && state.Running &&
+			(state.Health == nil || state.Health.Status != container.Healthy),
+		ExitCode: state.ExitCode, StartedAt: startedAt, FinishedAt: finishedAt,
 	}, nil
 }
 

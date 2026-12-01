@@ -695,6 +695,12 @@ func (e *Engine) advance(ctx context.Context, w Workload, worker Worker, reserve
 	expired := now.After(deadline) && !status.Started && w.State == Starting
 	if status.Started && w.State == Starting {
 		expired = status.StartedAt.After(deadline)
+		if status.ReadinessPending {
+			if !now.After(deadline) {
+				return nil
+			}
+			expired = true
+		}
 	}
 	if w.Submission.Kind == "job" && w.State == Running {
 		expired = status.FinishedAt.After(deadline) || (status.Running && now.After(deadline))
