@@ -43,6 +43,7 @@ var (
 
 	deployNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}$`)
 	shaRe        = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+	branchRe     = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,200}$`)
 	gitHosts     = map[string]bool{
 		"github.com": true,
 	}
@@ -117,6 +118,7 @@ type Build struct {
 	Status       string     `json:"status"`
 	Reason       string     `json:"reason,omitempty"`
 	CommitSHA    string     `json:"commit_sha,omitempty"`
+	SourceBranch string     `json:"source_branch,omitempty"`
 	Image        string     `json:"image,omitempty"`
 	ImageDigest  string     `json:"image_digest,omitempty"`
 	Log          string     `json:"log,omitempty"`
@@ -295,7 +297,7 @@ func scanBuild(row interface{ Scan(...any) error }) (Build, error) {
 	var b Build
 	var started, finished sql.NullInt64
 	if err := row.Scan(&b.ID, &b.DeploymentID, &b.Revision, &b.Status, &b.Reason, &b.CommitSHA,
-		&b.Image, &b.ImageDigest, &b.Log, &started, &finished, &b.CreatedBy); err != nil {
+		&b.Image, &b.ImageDigest, &b.Log, &started, &finished, &b.CreatedBy, &b.SourceBranch); err != nil {
 		return b, err
 	}
 	b.StartedAt = time.Unix(0, started.Int64).UTC()
@@ -306,7 +308,7 @@ func scanBuild(row interface{ Scan(...any) error }) (Build, error) {
 	return b, nil
 }
 
-const buildColumns = "id,deployment_id,revision,status,reason,commit_sha,image,image_digest,log,started_at,finished_at,created_by"
+const buildColumns = "id,deployment_id,revision,status,reason,commit_sha,image,image_digest,log,started_at,finished_at,created_by,source_branch"
 
 func (s *Store) ListBuilds(ctx context.Context, deploymentID string, limit int) ([]Build, error) {
 	if limit <= 0 || limit > 50 {
@@ -330,7 +332,57 @@ func (s *Store) ListBuilds(ctx context.Context, deploymentID string, limit int) 
 
 // TriggerBuild records a build and executes it on the bounded build queue.
 // It returns immediately; inspect the build for progress.
-func (s *Store) TriggerBuild(ctx context.Context, deployment Deployment, commit string, gitToken string, dockerfile []byte, actor string) (Build, error) {
+func (s *Store) TriggerBuild(ctx context.Context, deployment Deployment, commit, branch, gitToken string, dockerfile []byte, actor string) (Build, error) {
+	if commit != "" && branch != "" {
+		return Build{}, fmt.Errorf("%w: select either a commit or a branch", ErrBadInput)
+	}
+	if deployment.SourceKind != "git" && (commit != "" || branch != "") {
+		return Build{}, fmt.Errorf("%w: only Git sources accept a commit or branch", ErrBadInput)
+	}
+	return s.triggerBuild(ctx, buildInput{
+		Deployment: deployment, Commit: commit, Branch: branch, GitToken: gitToken,
+		Dockerfile: dockerfile, Build: Build{CreatedBy: actor},
+	}, WebhookTrigger{})
+}
+
+func (s *Store) TriggerWebhookBuild(ctx context.Context, trigger WebhookTrigger) (Build, error) {
+	if trigger.Deployment.SourceKind != "git" || trigger.webhookID == "" {
+		return Build{}, fmt.Errorf("%w: valid webhook with a Git source required", ErrBadInput)
+	}
+	return s.triggerBuild(ctx, buildInput{
+		Deployment: trigger.Deployment, Commit: trigger.commit, Branch: trigger.Branch,
+		Build: Build{CreatedBy: trigger.Actor},
+	}, trigger)
+}
+
+func (s *Store) triggerBuild(ctx context.Context, input buildInput, webhook WebhookTrigger) (Build, error) {
+	if !ValidCommit(input.Commit) || !validBranch(input.Branch) {
+		return Build{}, fmt.Errorf("%w: provide a Git SHA prefix or a valid branch name", ErrBadInput)
+	}
+	d := input.Deployment
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Build{}, err
+	}
+	defer tx.Rollback()
+	if webhook.webhookID != "" {
+		// A valid signature checked before this transaction may have raced
+		// deletion. Recheck the hook as part of the build admission.
+		var active bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM deploy_webhooks
+			WHERE id=? AND project_id=? AND deployment_id=? AND enabled=1)`,
+			webhook.webhookID, d.ProjectID, d.ID).Scan(&active); err != nil {
+			return Build{}, err
+		}
+		if !active {
+			return Build{}, ErrNotFound
+		}
+		build, err := scanBuild(tx.QueryRowContext(ctx, "SELECT "+buildColumns+" FROM builds WHERE webhook_delivery=? AND webhook_delivery<>''",
+			webhook.deliveryKey))
+		if !errors.Is(err, sql.ErrNoRows) {
+			return build, err
+		}
+	}
 	if s.builder == nil {
 		return Build{}, fmt.Errorf("%w: this coordinator has no image builder (requires a local Docker daemon)", ErrForbidden)
 	}
@@ -339,37 +391,42 @@ func (s *Store) TriggerBuild(ctx context.Context, deployment Deployment, commit 
 	default:
 		return Build{}, fmt.Errorf("%w: build queue is full; try again shortly", ErrConflict)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		<-s.builder.queue
-		return Build{}, err
-	}
-	defer tx.Rollback()
+	queued := false
+	defer func() {
+		if !queued {
+			<-s.builder.queue
+		}
+	}()
 	var nextRevision int
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision),0)+1 FROM (
 		SELECT revision FROM deployment_revisions WHERE deployment_id=?
 		UNION ALL SELECT revision FROM builds WHERE deployment_id=?
-	)`, deployment.ID, deployment.ID).Scan(&nextRevision)
+	)`, d.ID, d.ID).Scan(&nextRevision)
 	if err != nil {
-		<-s.builder.queue
 		return Build{}, err
 	}
 	now := s.now()
 	build := Build{
-		ID: strings.ReplaceAll(newID("bld"), "-", ""), DeploymentID: deployment.ID, Revision: nextRevision,
-		Status: "queued", CommitSHA: commit, StartedAt: now, CreatedBy: actor,
+		ID: strings.ReplaceAll(newID("bld"), "-", ""), DeploymentID: d.ID, Revision: nextRevision,
+		Status: "queued", CommitSHA: input.Commit, SourceBranch: input.Branch, StartedAt: now, CreatedBy: input.Build.CreatedBy,
 	}
 	if _, err := tx.ExecContext(ctx,
-		"INSERT INTO builds(id,deployment_id,revision,status,reason,commit_sha,started_at,created_by) VALUES(?,?,?,?,?,?,?,?)",
-		build.ID, deployment.ID, build.Revision, build.Status, "", commit, now.UnixNano(), actor); err != nil {
-		<-s.builder.queue
+		`INSERT INTO builds(id,deployment_id,revision,status,commit_sha,started_at,created_by,source_branch,webhook_delivery)
+		VALUES(?,?,?,?,?,?,?,?,?)`, build.ID, d.ID, build.Revision, build.Status, build.CommitSHA,
+		now.UnixNano(), build.CreatedBy, build.SourceBranch, webhook.deliveryKey); err != nil {
 		return Build{}, err
+	}
+	if webhook.webhookID != "" {
+		if _, err := tx.ExecContext(ctx, "UPDATE deploy_webhooks SET deliveries=deliveries+1 WHERE id=?", webhook.webhookID); err != nil {
+			return Build{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		<-s.builder.queue
 		return Build{}, err
 	}
-	go s.runBuild(buildInput{Build: build, Deployment: deployment, Commit: commit, GitToken: gitToken, Dockerfile: dockerfile})
+	queued = true
+	input.Build = build
+	go s.runBuild(input)
 	return build, nil
 }
 
@@ -377,6 +434,7 @@ type buildInput struct {
 	Build      Build
 	Deployment Deployment
 	Commit     string
+	Branch     string
 	GitToken   string
 	Dockerfile []byte
 }
@@ -406,7 +464,7 @@ func (s *Store) executeBuild(ctx context.Context, input buildInput) error {
 	image := fmt.Sprintf("kamui-deploy/%s:%d", input.Deployment.ID, input.Build.Revision)
 	switch input.Deployment.SourceKind {
 	case "git":
-		result = s.builder.BuildFromGit(ctx, input.Deployment.SourceRef, input.Commit, input.GitToken, image)
+		result = s.builder.BuildFromGit(ctx, input.Deployment.SourceRef, input.Commit, input.Branch, input.GitToken, image)
 	case "dockerfile":
 		result = s.builder.BuildFromDockerfile(ctx, input.Dockerfile, image)
 	case "image":
@@ -852,6 +910,16 @@ type Webhook struct {
 }
 
 func (s *Store) CreateWebhook(ctx context.Context, projectID, deploymentID, branchFilter, actor string) (Webhook, string, error) {
+	if !validBranch(branchFilter) {
+		return Webhook{}, "", fmt.Errorf("%w: invalid branch filter", ErrBadInput)
+	}
+	deployment, err := s.GetDeployment(ctx, projectID, deploymentID)
+	if err != nil {
+		return Webhook{}, "", err
+	}
+	if deployment.SourceKind != "git" {
+		return Webhook{}, "", fmt.Errorf("%w: webhooks require a Git source", ErrBadInput)
+	}
 	secret, err := identity.NewSecretToken("whsec", 24)
 	if err != nil {
 		return Webhook{}, "", err
@@ -901,16 +969,17 @@ func (s *Store) DeleteWebhook(ctx context.Context, projectID, webhookID string) 
 }
 
 type WebhookTrigger struct {
-	Deployment Deployment
-	Commit     string
-	Branch     string
-	Actor      string
+	Deployment  Deployment
+	Branch      string
+	Actor       string
+	commit      string
+	webhookID   string
+	deliveryKey string
 }
 
 // MatchWebhook authenticates a signed delivery. Signature is HMAC-SHA256 over
-// "timestamp.body" with the webhook secret; deliveries older than five minutes
-// are rejected to bound replay.
-func (s *Store) MatchWebhook(ctx context.Context, webhookID, signature, timestamp, body string, payloadBranch string) (WebhookTrigger, error) {
+// the timestamp header value followed by the exact body with no separator.
+func (s *Store) MatchWebhook(ctx context.Context, webhookID, signature, timestamp string, body []byte) (WebhookTrigger, error) {
 	var w Webhook
 	var enabled, createdAt int
 	err := s.db.QueryRowContext(ctx,
@@ -924,25 +993,35 @@ func (s *Store) MatchWebhook(ctx context.Context, webhookID, signature, timestam
 	}
 	w.CreatedAt = time.Unix(0, int64(createdAt)).UTC()
 	stamp, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil || time.Since(time.Unix(stamp, 0)) > 5*time.Minute || time.Unix(stamp, 0).After(time.Now().Add(time.Minute)) {
+	now := s.now()
+	if err != nil || now.Sub(time.Unix(stamp, 0)) > 5*time.Minute || time.Unix(stamp, 0).After(now.Add(time.Minute)) {
 		return WebhookTrigger{}, fmt.Errorf("%w: stale or invalid timestamp", ErrForbidden)
 	}
 	mac := hmac.New(sha256.New, []byte(w.Secret))
 	mac.Write([]byte(timestamp))
-	mac.Write([]byte(body))
+	mac.Write(body)
 	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(expected), []byte(signature)) {
 		return WebhookTrigger{}, fmt.Errorf("%w: signature mismatch", ErrForbidden)
 	}
-	if w.BranchFilter != "" && payloadBranch != w.BranchFilter {
-		return WebhookTrigger{}, fmt.Errorf("%w: branch %s does not match the trigger filter", ErrForbidden, payloadBranch)
+	var payload struct {
+		Branch string `json:"branch"`
+		Commit string `json:"commit"`
 	}
-	deployment, err := s.GetDeploymentByID(ctx, w.DeploymentID)
+	if err := json.Unmarshal(body, &payload); err != nil || !ValidCommit(payload.Commit) || !validBranch(payload.Branch) ||
+		(payload.Commit == "" && payload.Branch == "") {
+		return WebhookTrigger{}, fmt.Errorf("%w: delivery requires a valid branch or commit", ErrBadInput)
+	}
+	branch := strings.TrimPrefix(payload.Branch, "refs/heads/")
+	if w.BranchFilter != "" && branch != strings.TrimPrefix(w.BranchFilter, "refs/heads/") {
+		return WebhookTrigger{}, fmt.Errorf("%w: branch %s does not match the trigger filter", ErrForbidden, branch)
+	}
+	deployment, err := s.GetDeployment(ctx, w.ProjectID, w.DeploymentID)
 	if err != nil {
 		return WebhookTrigger{}, err
 	}
-	_, _ = s.db.ExecContext(ctx, "UPDATE deploy_webhooks SET deliveries=deliveries+1 WHERE id=?", w.ID)
-	return WebhookTrigger{Deployment: deployment, Commit: "", Branch: payloadBranch, Actor: "webhook:" + w.ID}, nil
+	return WebhookTrigger{Deployment: deployment, Branch: branch, Actor: "webhook:" + w.ID, commit: payload.Commit,
+		webhookID: w.ID, deliveryKey: w.ID + ":" + signature}, nil
 }
 
 func (s *Store) GetDeploymentByID(ctx context.Context, id string) (Deployment, error) {
@@ -972,3 +1051,18 @@ func ValidateGitSource(raw string) error {
 }
 
 func ValidCommit(sha string) bool { return sha == "" || shaRe.MatchString(sha) }
+
+func validBranch(branch string) bool {
+	if branch == "" {
+		return true
+	}
+	if !branchRe.MatchString(branch) || strings.HasPrefix(branch, "-") || strings.Contains(branch, "..") || strings.HasSuffix(branch, ".") {
+		return false
+	}
+	for _, part := range strings.Split(branch, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
+}

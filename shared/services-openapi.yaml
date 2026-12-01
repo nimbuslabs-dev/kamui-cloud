@@ -308,7 +308,8 @@ paths:
             schema:
               type: object
               properties:
-                commit: { type: string }
+                commit: { type: string, description: Git commit SHA or prefix. Mutually exclusive with branch. }
+                branch: { type: string, description: Git branch resolved to an exact commit before download. }
                 dockerfile: { type: string }
       responses:
         '202': { description: Build queued }
@@ -345,8 +346,11 @@ paths:
       operationId: webhookTrigger
       security: []
       description: >-
-        HMAC-SHA256 signature over "timestamp.body" in X-Kamui-Signature;
-        X-Kamui-Timestamp must be within five minutes (replay bound).
+        HMAC-SHA256 over the X-Kamui-Timestamp value followed by the exact
+        body bytes, with no separator. X-Kamui-Signature uses the sha256=
+        prefix; the timestamp can be up to five minutes old or one minute
+        ahead. Repeating an authenticated delivery returns the same build.
+        Webhooks fetch public GitHub repositories.
       requestBody:
         required: true
         content:
@@ -357,7 +361,8 @@ paths:
                 branch: { type: string }
                 commit: { type: string }
       responses:
-        '202': { description: Build queued }
+        '202': { description: Build queued or existing build returned }
+        '413': { description: Delivery body exceeds 256 KiB }
         '403': { description: Signature, timestamp or branch filter rejected }
         default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/training:

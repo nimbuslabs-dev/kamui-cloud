@@ -80,7 +80,7 @@ func (a *app) deployCommand() *cobra.Command {
 		},
 	})
 	for _, op := range []struct{ name, method, path string }{
-		{"start", "POST", "/start"}, {"stop", "POST", "/stop"}, {"restart", "POST", "/start"},
+		{"start", "POST", "/start"}, {"stop", "POST", "/stop"},
 	} {
 		op := op
 		group.AddCommand(&cobra.Command{
@@ -90,23 +90,34 @@ func (a *app) deployCommand() *cobra.Command {
 			},
 		})
 	}
-	group.AddCommand(&cobra.Command{
-		Use: "build DEPLOYMENT [--commit SHA] [--dockerfile CONTENT]", Short: "Trigger a build",
+	build := &cobra.Command{
+		Use: "build DEPLOYMENT", Short: "Trigger a build", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			commit, _ := cmd.Flags().GetString("commit")
+			branch, _ := cmd.Flags().GetString("branch")
 			dockerfile, _ := cmd.Flags().GetString("dockerfile")
+			if commit != "" && branch != "" {
+				return failure(2, "usage", "choose either --commit or --branch")
+			}
 			body := map[string]any{}
 			if commit != "" {
 				body["commit"] = commit
+			}
+			if branch != "" {
+				body["branch"] = branch
 			}
 			if dockerfile != "" {
 				body["dockerfile"] = dockerfile
 			}
 			return a.serviceSend(cmd, "POST", svcProjectPath("/deployments/"+args[0]+"/builds"), body)
 		},
-	})
+	}
+	build.Flags().String("commit", "", "Git commit SHA or prefix")
+	build.Flags().String("branch", "", "Git branch to resolve to an exact commit")
+	build.Flags().String("dockerfile", "", "Inline Dockerfile content")
+	group.AddCommand(build)
 	group.AddCommand(&cobra.Command{
-		Use: "release DEPLOYMENT REVISION", Short: "Release a built revision", Args: usageArgs(cobra.ExactArgs(2)),
+		Use: "release DEPLOYMENT REVISION", Short: "Stage a built revision for activation after readiness", Args: usageArgs(cobra.ExactArgs(2)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.serviceSend(cmd, "POST", svcProjectPath("/deployments/"+args[0]+"/revisions/"+args[1]+"/release"), map[string]any{})
 		},
@@ -123,8 +134,8 @@ func (a *app) deployCommand() *cobra.Command {
 			return a.serviceSend(cmd, "POST", svcProjectPath("/deployments/"+args[0]+"/logs"), map[string]any{})
 		},
 	})
-	group.AddCommand(&cobra.Command{
-		Use:   "proxy DEPLOYMENT [--method GET --path /path --data JSON]",
+	proxy := &cobra.Command{
+		Use:   "proxy DEPLOYMENT",
 		Short: "Send an authenticated request through the deployment service proxy",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -144,17 +155,20 @@ func (a *app) deployCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var body any
+			var body []byte
 			if data != "" {
-				body = json.RawMessage(data)
+				body = []byte(data)
+				if !json.Valid(body) {
+					return failure(2, "usage", "--data must contain valid JSON")
+				}
 			}
-			result, err := client.request(cmd.Context(), method, svcProjectPath("/deployments/"+args[0]+"/proxy"+path), body, "")
-			if err != nil {
-				return err
-			}
-			return printJSON(cmd.OutOrStdout(), result, a.cloud.JSON)
+			return client.streamRawResponse(cmd.Context(), method, svcProjectPath("/deployments/"+args[0]+"/proxy"+path), body, cmd.OutOrStdout())
 		},
-	})
+	}
+	proxy.Flags().String("method", "GET", "HTTP method to send to the application")
+	proxy.Flags().String("path", "", "Service-relative path and optional query")
+	proxy.Flags().String("data", "", "JSON request body")
+	group.AddCommand(proxy)
 	group.AddCommand(&cobra.Command{
 		Use: "delete DEPLOYMENT", Short: "Stop and delete a deployment", Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {

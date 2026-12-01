@@ -95,3 +95,35 @@ func TestStoreDownloadEscapesObjectKey(t *testing.T) {
 		t.Fatalf("store object download = %d %q", code, out)
 	}
 }
+
+func TestDeployBuildBranchAndProxyPlainResponse(t *testing.T) {
+	_, endpoint, token := testCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/projects/default/deployments/dep-1/builds":
+			var body map[string]string
+			err := json.NewDecoder(r.Body).Decode(&body)
+			if err != nil || r.Method != http.MethodPost || body["branch"] != "release/blue" {
+				t.Errorf("build request = %s %s %+v, %v", r.Method, r.URL, body, err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"id":"bld-1"}`)
+		case "/v1/projects/default/deployments/dep-1/proxy/status":
+			if r.Method != http.MethodGet || r.URL.Query().Get("detail") != "yes" {
+				t.Errorf("proxy request = %s %s", r.Method, r.URL)
+			}
+			_, _ = io.WriteString(w, "app is ready")
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	args := []string{"--url", endpoint, "--token-file", token, "deploy"}
+	code, out := runCLI(t, append(args, "build", "dep-1", "--project", "default", "--branch", "release/blue")...)
+	if code != 0 {
+		t.Fatalf("deploy build = %d %s", code, out)
+	}
+	code, out = runCLI(t, append(args, "proxy", "dep-1", "--project", "default", "--method", "GET", "--path", "/status?detail=yes")...)
+	if code != 0 || out != "app is ready" {
+		t.Fatalf("deploy proxy = %d %q", code, out)
+	}
+}

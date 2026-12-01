@@ -47,8 +47,8 @@ const (
 
 // BuildFromGit fetches an authorized GitHub repository snapshot, materializes
 // it into a bounded build context and builds it.
-func (b *Builder) BuildFromGit(ctx context.Context, repoURL, commit, token, baseTag string) buildResult {
-	archive, sha, err := fetchGitArchive(ctx, repoURL, commit, token)
+func (b *Builder) BuildFromGit(ctx context.Context, repoURL, commit, branch, token, baseTag string) buildResult {
+	archive, sha, err := fetchGitArchive(ctx, repoURL, commit, branch, token)
 	if err != nil {
 		return buildResult{Err: err}
 	}
@@ -114,7 +114,7 @@ func safeDockerfile(dockerfile []byte) bool {
 	return true
 }
 
-func fetchGitArchive(ctx context.Context, repoURL, commit, token string) ([]byte, string, error) {
+func fetchGitArchive(ctx context.Context, repoURL, commit, branch, token string) ([]byte, string, error) {
 	parts := strings.TrimPrefix(repoURL, "https://github.com/")
 	parts = strings.TrimSuffix(parts, ".git")
 	parts = strings.Trim(parts, "/")
@@ -124,6 +124,9 @@ func fetchGitArchive(ctx context.Context, repoURL, commit, token string) ([]byte
 	ref := commit
 	if ref == "" {
 		ref = "HEAD"
+		if branch != "" {
+			ref = "heads/" + branch
+		}
 	}
 	httpClient := &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) != 1 || req.URL.Scheme != "https" || req.URL.Host != "codeload.github.com" {

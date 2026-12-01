@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -235,6 +234,7 @@ func (h *deployHandler) TriggerBuild(w http.ResponseWriter, r *http.Request) {
 	}
 	var input struct {
 		Commit     string `json:"commit,omitempty"`
+		Branch     string `json:"branch,omitempty"`
 		Dockerfile string `json:"dockerfile,omitempty"`
 	}
 	if r.ContentLength != 0 {
@@ -248,8 +248,13 @@ func (h *deployHandler) TriggerBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var gitToken string
-	if h.ids != nil {
-		gitToken, _ = h.ids.GetUserGitHubToken(r.Context(), p.User.ID)
+	if h.ids != nil && deployment.SourceKind == "git" {
+		var err error
+		gitToken, err = h.ids.GetUserGitHubToken(r.Context(), p.User.ID)
+		if err != nil && !errors.Is(err, identity.ErrGitHubNotLinked) {
+			deployError(w, err)
+			return
+		}
 	}
 	var dockerfile []byte
 	if deployment.SourceKind == "dockerfile" {
@@ -259,7 +264,7 @@ func (h *deployHandler) TriggerBuild(w http.ResponseWriter, r *http.Request) {
 		}
 		dockerfile = []byte(input.Dockerfile)
 	}
-	build, err := h.store.TriggerBuild(r.Context(), deployment, input.Commit, gitToken, dockerfile, p.User.ID)
+	build, err := h.store.TriggerBuild(r.Context(), deployment, input.Commit, input.Branch, gitToken, dockerfile, p.User.ID)
 	if err != nil {
 		deployError(w, err)
 		return
@@ -550,20 +555,17 @@ func (h *deployHandler) WebhookTrigger(w http.ResponseWriter, r *http.Request) {
 	webhookID := r.PathValue("webhook")
 	signature := r.Header.Get("X-Kamui-Signature")
 	timestamp := r.Header.Get("X-Kamui-Timestamp")
-	body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		apierr.WriteError(w, http.StatusRequestEntityTooLarge, "too_large", "the webhook payload is too large")
+		return
+	}
 	if err != nil {
 		apierr.WriteError(w, http.StatusBadRequest, "invalid_request", "unreadable delivery body")
 		return
 	}
-	var payload struct {
-		Branch string `json:"branch"`
-		Commit string `json:"commit"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		apierr.WriteError(w, http.StatusBadRequest, "invalid_request", "invalid delivery payload")
-		return
-	}
-	trigger, err := h.store.MatchWebhook(r.Context(), webhookID, signature, timestamp, string(body), payload.Branch)
+	trigger, err := h.store.MatchWebhook(r.Context(), webhookID, signature, timestamp, body)
 	if err != nil {
 		deployError(w, err)
 		return
@@ -572,8 +574,7 @@ func (h *deployHandler) WebhookTrigger(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, http.StatusUnprocessableEntity, "invalid_trigger", "webhook triggers require a git source")
 		return
 	}
-	gitToken := ""
-	build, err := h.store.TriggerBuild(r.Context(), trigger.Deployment, payload.Commit, gitToken, nil, trigger.Actor)
+	build, err := h.store.TriggerWebhookBuild(r.Context(), trigger)
 	if err != nil {
 		deployError(w, err)
 		return

@@ -63,7 +63,7 @@ func TestDeploymentLifecycleWithoutBuilder(t *testing.T) {
 	}
 
 	// TriggerBuild without a builder fails clearly instead of hanging.
-	if _, err := store.TriggerBuild(ctx, deployment, "", "", nil, "local-admin"); err == nil {
+	if _, err := store.TriggerBuild(ctx, deployment, "", "", "", nil, "local-admin"); err == nil {
 		t.Fatal("build without a builder must fail with a clear error")
 	}
 
@@ -102,7 +102,7 @@ func TestWebhookSignatureValidation(t *testing.T) {
 	}
 	body := `{"branch":"main","commit":""}`
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	trigger, err := store.MatchWebhook(ctx, webhook.ID, sign(body, ts), ts, body, "main")
+	trigger, err := store.MatchWebhook(ctx, webhook.ID, sign(body, ts), ts, []byte(body))
 	if err != nil {
 		t.Fatalf("valid delivery rejected: %v", err)
 	}
@@ -111,34 +111,33 @@ func TestWebhookSignatureValidation(t *testing.T) {
 	}
 
 	// Wrong signature.
-	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(body, ts)+"0", ts, body, "main"); err == nil {
+	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(body, ts)+"0", ts, []byte(body)); err == nil {
 		t.Fatal("bad signature must be rejected")
 	}
 	// Stale timestamp (replay).
 	old := strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10)
-	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(body, old), old, body, "main"); err == nil {
+	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(body, old), old, []byte(body)); err == nil {
 		t.Fatal("replayed delivery must be rejected")
 	}
 	// Branch filter mismatch.
-	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(body, ts), ts, body, "feature"); err == nil {
+	mismatch := `{"branch":"feature","commit":""}`
+	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(mismatch, ts), ts, []byte(mismatch)); err == nil {
 		t.Fatal("branch filter must be enforced")
 	}
 	// Unknown webhook.
-	if _, err := store.MatchWebhook(ctx, "whk-missing", sign(body, ts), ts, body, "main"); err == nil {
+	if _, err := store.MatchWebhook(ctx, "whk-missing", sign(body, ts), ts, []byte(body)); err == nil {
 		t.Fatal("unknown webhook must be rejected")
 	}
 
-	// Deliveries are counted for history.
-	_, _ = store.MatchWebhook(ctx, webhook.ID, sign(body, ts), ts, body, "main")
-	listed, _ = store.ListWebhooks(ctx, deployment.ID)
-	if listed[0].Deliveries < 2 {
-		t.Fatalf("deliveries = %d", listed[0].Deliveries)
+	listed, err = store.ListWebhooks(ctx, deployment.ID)
+	if err != nil || listed[0].Deliveries != 0 {
+		t.Fatalf("signature validation alone changed delivery history: %+v %v", listed, err)
 	}
 
 	if err := store.DeleteWebhook(ctx, "default", webhook.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(body, ts), ts, body, "main"); err == nil {
+	if _, err := store.MatchWebhook(ctx, webhook.ID, sign(body, ts), ts, []byte(body)); err == nil {
 		t.Fatal("deleted webhook must stop accepting deliveries")
 	}
 }

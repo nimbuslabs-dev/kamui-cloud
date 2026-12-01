@@ -151,6 +151,42 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any, 
 // uninterpreted response bytes, for binary uploads and downloads where JSON
 // framing would corrupt the content.
 func (c *apiClient) rawRequest(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	resp, err := c.rawResponse(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	const limit = 1 << 30
+	result, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(result) > limit {
+		return nil, failure(6, "response", "cannot read the coordinator response")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, c.responseError(resp.StatusCode, result)
+	}
+	return result, nil
+}
+
+func (c *apiClient) streamRawResponse(ctx context.Context, method, path string, body []byte, out io.Writer) error {
+	resp, err := c.rawResponse(ctx, method, path, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if err != nil {
+			return failure(6, "response", "cannot read the coordinator response")
+		}
+		return c.responseError(resp.StatusCode, data)
+	}
+	if _, err := io.Copy(out, resp.Body); err != nil {
+		return failure(6, "response", "cannot stream the application response")
+	}
+	return nil
+}
+
+func (c *apiClient) rawResponse(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
 	var payload io.Reader
 	if body != nil {
 		payload = bytes.NewReader(body)
@@ -167,16 +203,7 @@ func (c *apiClient) rawRequest(ctx context.Context, method, path string, body []
 	if err != nil {
 		return nil, failure(6, "connection", "could not reach the coordinator")
 	}
-	defer resp.Body.Close()
-	const limit = 1 << 30
-	result, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || len(result) > limit {
-		return nil, failure(6, "response", "cannot read the coordinator response")
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, c.responseError(resp.StatusCode, result)
-	}
-	return result, nil
+	return resp, nil
 }
 
 func (c *apiClient) responseError(status int, data []byte) error {
