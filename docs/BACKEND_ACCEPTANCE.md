@@ -1,6 +1,27 @@
 # Backend acceptance
 
-Reviewed baseline `f15b8a81c447521fd6e9a967d1ac2f070e34e24e`. These checks use disposable SQLite databases and files. Earlier deployment evidence remains historical.
+The remediation started at `e043df0534177ea6bdae3ddea0a968548c4e3226` on `feat/mobile-workspace-mvp`. Runtime checks used disposable resources on a Darwin ARM64 host with Go 1.27.2 and Docker Desktop Engine 29.9.3 on Linux ARM64. The Docker VM reported 8,319,438,848 bytes of memory. No separate worker host or supported GPU participated.
+
+| Phase | Implementation status | Verified locally | Remaining gate |
+| --- | --- | --- | --- |
+| 08 Workspace | PARTIAL | Real code-server, editor assets, authenticated WebSockets, Git, idle stop, restart persistence and session revocation | Remote workspace provisioning remains incomplete. Separate-host IDE acceptance is BLOCKED pending another host. |
+| 09 Deploy | PARTIAL | Exact Git builds, healthy candidate activation, A/B/rollback, broken candidate isolation, coordinator restart, signed webhook replay | Physical worker routing and private domain end-to-end acceptance remain open. Live GitHub credentials were unavailable. |
+| 10 Store and Backup | PARTIAL | MinIO multipart, cancellation, range, authorization, replacement safety, isolated S3 import and recovery cleanup. Local volume acceptance is historical. | Remote volume recovery protocol and independent worker acceptance remain open. |
+| 11 Train | PARTIAL | Actual CPU checkpoint restore from step 4 through step 8, model and metric collection, same-host Rust worker upload and resume | Physical worker and GPU acceptance are BLOCKED. |
+| 12 Infer | PASS for the supported coordinator CPU adapter | Two registered models, input-dependent inference, project isolation, corrupt model rejection, stop and restart | Other runtime names and external proxy creation are unavailable. Streaming and GPU serving are outside the numerical adapter. |
+| 14 Database and SRE | PARTIAL | PostgreSQL 17 native dump and isolated restore with real data, healthy-to-unhealthy alert, deduplication and resolution | PostgreSQL remote operations, one-call restart, Redis and MySQL adapters, durable native recovery reconciliation and broader SRE telemetry remain open. |
+
+## Reproducible checks and observed evidence
+
+- Train. From `api/` run `KAMUI_TEST_DOCKER_ML=1 go test -count=1 -v ./internal/ml -run TestDockerTrainingCheckpointResume` with Docker Engine and cached `busybox:1.37`. The pinned trainer restored step 4 with weight 61 and velocity 10. Checkpoint SHA-256 was `8454151af3686ef1af6666291a9bba55d260f64e82538879c9787739e2dbc3d4`. The resumed and uninterrupted model matched at `8755ee1890d2419de9024a828921700cc28eb742ee1bea96f3bd1eaf4e4e8582`. Resumed metrics SHA-256 was `76337637207add47ca6edce7a246bd93fd0b13bf2b5ffe3c67b6d683c10e2eb0`. ML tests cover ownership, corruption and metadata failure. The same-host Rust worker run produced the same checkpoint and model digests. It returned squared errors 1, 49, 16, 36 for steps 5–8 and rejected unauthorized resume with HTTP 401. The reproducible harness is `sh ops/tests/train_worker_docker.sh`.
+- Infer. `go test -count=1 -v ./internal/http -run TestRegisteredLinearModelsProduceDifferentPredictions` ran the actual Go HTTP handlers and model evaluator. Model weights `[2,-1]` and bias `0.5` returned `5.5` for `[3,1]` and `-0.5` for `[1,3]` after restart. Weights `[-1,3]` and bias `1` returned `1` and `9` for those inputs. This is numerical inference.
+- Deploy. `sh ops/tests/deploy_docker.sh` built local Git commits `05df3fc9c71c9771a7df8dc25a026c6a22d1ba92`, `4272b1a9000c595204d097d0249f9169f3a264b6` and `b6b092aa84611b4e57910856938395dceaaef257` through a controlled GitHub transport fixture. HTTP 200 bodies were `version A`, `version B`, and `version A` after rollback, broken revision C, and coordinator restart. Unauthenticated access returned 401 and a stopped route returned 503. The same signed webhook returned build `bldcf1bac22603cb283` on retry and after restart.
+- Store and Backup. From `api/` run `go test -count=1 -v ./internal/objectstore -run TestS3Live` with `KAMUI_TEST_S3_ENDPOINT`, `KAMUI_TEST_S3_ACCESS_KEY` and `KAMUI_TEST_S3_SECRET_KEY` for a disposable loopback MinIO instance. The 10,850,000-byte object used multipart ETag `"ad7accf71fa24ee5c603ce961f1417d5-2"`. Upload, download and restore matched SHA-256 `153a58c36f9e5cbfdcdd9a8f148ce49fa08b33fc849f249493d77891ff38c4d7`. Range, deletion, rejection with invalid credentials, failed replacement, interrupted multipart cleanup and corrupt restore rejection passed.
+- Workspace. `ops/tests/workspace_idle.py` and `ops/tests/browser.cjs` exercised an isolated Compose project over loopback HTTPS with a 12-second idle timeout. Chromium observed two HTTP 101 upgrades, and an active editor stayed running past the timeout. Git reported branch `master`. Closing the editor allowed idle stop. Restart reread `kamui-browser-87f2901d52.txt` containing `kamui-saved-87f2901d52`. Logout closed both reopened sessions and the next IDE access returned 401.
+- PostgreSQL. From `api/` run `KAMUI_TEST_DOCKER_POSTGRES=1 go test -count=1 -v ./internal/ops -run TestDockerPostgresRecovery` with Docker Engine and cached `postgres:17-alpine`. The authenticated Workspace Manager bridge executed a native dump and restored into a new database on a different managed instance. Source and restore contained `1|quartz` and `9|mica`; same-instance, corrupt archive and cross-project attempts were rejected. The 1,629-byte dump had SHA-256 `daf0e724ae0370132efd299b958659f30cc971d4834cd7d2a798a6e328582f28`. A separate stop/start on the original volume preserved both source records.
+- SRE. `sh ops/tests/service_health_alert_docker.sh` observed an actual HTTP service healthy at 2026-11-30 16:42:33.711966 UTC, alert 1 firing at 16:42:35.607889 UTC and that same event resolving at 16:42:41.608494 UTC. Two more unhealthy cycles produced no duplicate. Store tests cover cooldown, restart persistence and project scoping.
+
+## Historical recovery checks
 
 | Finding | Scope | Result |
 | --- | --- | --- |
@@ -10,41 +31,5 @@ Reviewed baseline `f15b8a81c447521fd6e9a967d1ac2f070e34e24e`. These checks use d
 | BAK-04 | Managed Docker-volume restore and project object import | PASS for coordinator-managed local Docker volumes and local project object storage. The authenticated manager bridge exported an offline Docker volume, restored it to a fresh volume, and reread its bytes, UID, GID and mode. Project object import into new buckets preserved the checksum, key, content type and empty buckets. |
 | ML-01 | Training, checkpoint and model artifact ownership | PASS. Store tests reject foreign training jobs, mismatched checkpoints, wrong-kind and cross-project artifacts, fabricated IDs, a conflicting client digest and a corrupt blob. Successful model registration derives bytes and digest from the artifact record. |
 | ML-02 | Model parent foreign key | PASS. A v6 migration preserves rows from v4 and v5, normalizes absent parents to SQL NULL, and verifies that FK enforcement is active after upgrade. |
-| ML-03 | Functional resume and model serving | PARTIAL. Resume validates ownership and integrity and returns HTTP 501. The deterministic resume and real model-output acceptance scenarios were not run. |
 
-## Remaining priority order
-
-1. ML-03. Stage a verified checkpoint on the assigned executor, register remote outputs, and prove deterministic resume and model-derived CPU inference.
-2. Verify Deploy Git builds and staged traffic activation, rollback and failure preservation across restart.
-3. Verify database-native backup and isolated restore, including project secret resolution, placement and same-name isolation.
-4. Verify S3 cancellation and multipart behavior against an isolated service. Audit Workspace idle and routing lifecycle, then the remaining backend modules and transaction boundaries.
-
-## Executed checks
-
-The BAK-04 Docker Engine round trip produced the same SHA-256 on both volumes, `b4691d93d4b95b2e5dc39fafb62bd5b84c78458256bb1f25a934a34a788ac2d8`. The local object-store round trip produced `4ab2143d5c4592799dc26553eac9ba7252b5081d5235d3a0d546eeedfead6cc1` in both buckets. Regression tests cover project isolation, corrupt archives, links, cancellation, quota rechecks and cleanup after restart. The Docker test rejects an in-use source, a foreign project, a mismatched engine and a missing pinned volume. Unrelated workloads can start while a transfer is active. The Docker Nginx test forwarded the escaped key verbatim and rejected writes on the read-only object route.
-
-API and CLI package tests, race checks and `go vet` passed. The read-only Linux Workspace Manager restored and reread the fixture through its authenticated bridge using the dedicated scratch volume. The isolated Compose workspace suite passed HTTPS, auth, CSRF, workspace isolation, Git with a disposable bare remote, restart and retention using freshly built API and Workspace Manager images.
-
-Volume backup requires a stopped source workload and a managed volume pinned to the current coordinator Docker engine. Existing unverified Docker names require operator migration before new mounts or backup. Volume archives accept regular files and directories. A manager interruption can leave a stopped export helper, reclaimed on the next export of its source. Project object import requires the local object backend. S3-backed installations can request a verified filesystem export with `mode=export`. Remote-worker volume backup and restore are outside this checkpoint.
-
-The earlier Rust checkpoint reported 10 unit and 1 integration test passing, with formatting and strict Clippy failures. Physical distributed tests, S3 live acceptance, deterministic training resume, real model inference, Deploy A/B rollback and native PostgreSQL record comparison remain NOT RUN at this checkpoint.
-
-## Confirmed by current source and still open
-
-- Deploy publishes `current_revision` during release and discards important update errors in `api/internal/deploy/deploy.go`. Safe candidate traffic preservation remains unverified.
-- PostgreSQL backup and restore still read the workload's stored password reference in `api/internal/ops/ops.go`. Secret resolution and assigned-worker execution require validation before relying on this path. Destructive restore still needs confirmation and recovery protection.
-- S3 uses a pipe into `PutObject` in `api/internal/objectstore/s3.go`. Multipart support and cancellation-safe producer shutdown remain open.
-- Workspace idle checks skip absent activity timestamps in `api/internal/http/workspaces.go`. Active-editor tracking, shutdown reconciliation and tunnel resource behavior require review.
-- Training and inference submit workloads before writing service metadata. An atomic create path and reservation/restart reconciliation remain open.
-
-## Local binaries
-
-The tracked `api/workspace-manager` and `cli/kamui-cloud` files were compiled Mach-O executables. Build replacements from their respective module directories with the repository Go toolchain:
-
-```sh
-# From api/
-go build -mod=readonly -trimpath -o workspace-manager ./cmd/workspace-manager
-
-# From cli/
-go build -mod=readonly -trimpath -o kamui-cloud ./cmd/kamui-cloud
-```
+The checkpoint at `e043df0` recorded a local managed volume round trip at SHA-256 `b4691d93d4b95b2e5dc39fafb62bd5b84c78458256bb1f25a934a34a788ac2d8` and a local project object round trip at `4ab2143d5c4592799dc26553eac9ba7252b5081d5235d3a0d546eeedfead6cc1`. Managed volume recovery still requires an offline source and the original coordinator engine. Coordinator SQLite metadata backup requires administrator access.

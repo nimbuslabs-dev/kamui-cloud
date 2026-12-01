@@ -2,13 +2,13 @@
 
 **Branch:** `feat/mobile-workspace-mvp`
 **Last Verified Commit:** see [Remote Commit SHA](#remote-commit-sha)
-**Date:** 2026-11-28 (backend integration checkpoint)
+**Date:** 2026-12-01 (backend remediation checkpoint)
 
 ---
 
 ## Independent backend audit checkpoint
 
-BAK-04 adds checksum-verified restore into new local project buckets or a fresh managed Docker volume on the original engine. Backup inspection, download, listing and restore require `project_id` for project records. Omitting it selects administrator-only coordinator metadata. Metadata restore and `backup restore --export` publish a verified filesystem export and return a path relative to coordinator storage. The ordered backlog resumes with ML-03. See [backend acceptance](BACKEND_ACCEPTANCE.md).
+BAK-04 adds checksum-verified restore into new local project buckets or a fresh managed Docker volume on the original engine. Backup inspection, download, listing and restore require `project_id` for project records. Omitting it selects administrator-only coordinator metadata. Metadata restore and `backup restore --export` publish a verified filesystem export and return a path relative to coordinator storage. For the current runtime evidence and open gates, see the acceptance matrix. See [backend acceptance](BACKEND_ACCEPTANCE.md).
 
 ## Completed Phases
 
@@ -20,13 +20,13 @@ BAK-04 adds checksum-verified restore into new local project buckets or a fresh 
 | 06: Distributed Worker Agent | ✅ Complete | Enrollment, worker protocol, real Docker execution |
 | 07: Intelligent Scheduler | ✅ Complete | Placement modes, explainable scoring, durable scheduling |
 | Shared prerequisites | ✅ Complete | Artifacts, secrets, registry scoping, volume locality, routes |
-| **08: Workspace backend** | ✅ **Complete** | MVP retained; bounded logs added; remote IDE routing via tunnel ✅ |
-| **09: Deploy** | PARTIAL | Build and release code exists. Candidate readiness, Git-source release and rollback remain under audit. |
-| **10: Store + Backup** | PARTIAL | Local project object import and managed Docker volume restore verified. Live S3 and assigned-worker PostgreSQL restore acceptance remain pending. |
-| **11: Train** | PARTIAL | Artifact ownership and integrity verified. Checkpoint resume execution is unavailable. |
-| **12: Infer** | PARTIAL | Authenticated proxy transport exists. Runtime-specific model loading remains unverified. |
+| **08: Workspace backend** | PARTIAL | Local idle, editor sessions, Git and persistence verified. Remote workspace provisioning is open. |
+| **09: Deploy** | PARTIAL | Git builds, candidate activation and rollback verified locally. Physical routing remains open. |
+| **10: Store + Backup** | PARTIAL | MinIO multipart and isolated import verified. Distributed volume recovery remains open. |
+| **11: Train** | PARTIAL | Deterministic optimizer resume and artifact collection verified. Physical worker and GPU gates remain open. |
+| **12: Infer** | Supported local adapter | Coordinator linear-json CPU inference verified. Other adapters are unavailable. |
 | **13: Collaboration** | ✅ **Complete** | Quotas with enforcement, usage accounting, role-preserving sharing |
-| **14: SRE + Databases** | ✅ **Complete** | Alert rules with dedup; PostgreSQL lifecycle verified live |
+| **14: SRE + Databases** | PARTIAL | Local PostgreSQL 17 recovery and service alert lifecycle verified. Remote operations and additional adapters remain open. |
 | **15: Drop** | ✅ **Complete** | Approval-gated transfers with checksums and expiry |
 | **Routing completion** | ✅ **Complete** | Deploy HTTP proxy + Workspace IDE WebSocket proxy over authenticated tunnel |
 | 16 (UI) | Deferred | Frontend freeze; see docs/UI_INTEGRATION_HANDOFF.md |
@@ -86,7 +86,7 @@ BAK-04 adds checksum-verified restore into new local project buckets or a fresh 
 | Volume backup/restore: tar extraction to new volume | ✅ |
 | PostgreSQL pg_dump/pg_restore: native dump/restore via docker exec | ✅ |
 | **VERIFIED**: Database restore defaults to ISOLATED restore (creates restore_<name>_<timestamp>, verifies table count) | ✅ |
-| **VERIFIED**: Force restore (?force=true) requires system admin, runs pg_restore -Fc -c -d <existing> | ✅ |
+| Legacy force restore | Superseded. Current recovery only restores to an independent instance. |
 | Deploy: dockerfile build → revision → release → RUNNING | ✅ (real Docker build) |
 | Train: genuine gradient-descent job, 50 metrics ingested from the process | ✅ |
 | Managed PostgreSQL: secret-based password, volume placement, private network | ✅ |
@@ -111,35 +111,16 @@ probes. Requests omit coordinator credentials. The loopback CLI ingress
 forwards the inference proxy only. For JSON endpoints, use
 `kamui-cloud infer request SERVICE --method GET --path /v1/models`.
 
-## Known limitations and BLOCKED items
+## Current execution contracts and limitations
 
-1. Inference GET/POST proxying now uses the outbound worker service tunnel. Tests cover framed HTTP and fence rejection. A separate-host Docker run over TLS remains BLOCKED pending a reachable worker test deployment.
-2. Remote worker output registration is PARTIAL: the agent stages outputs
-   locally; `/collect` covers local-executor workloads.
-3. Real model serving (Infer) needs an actual model runtime/model — BLOCKED
-   without one; protocol adapters are implemented and tested for wiring only.
-4. ~~Engine-level database dump/restore is `not_implemented`; volume backups
-   cover the storage path.~~ → **IMPLEMENTED**: PostgreSQL pg_dump/pg_restore via docker exec
-5. Live GitHub webhooks and Tailscale remain BLOCKED without credentials.
-6. Physical multi-device and real GPU execution remain BLOCKED.
-7. Managed databases intentionally run their official image user with narrow
-   CHOWN/FOWNER/DAC_OVERRIDE/SETUID/SETGID capabilities for state
-   initialization; ordinary workloads remain fully hardened nonroot.
+- Train resume requires a repository-digest-pinned image and `checkpoint_resume: true`. The trusted training command owns the checkpoint format. It must restore its model and optimizer state from read-only `KAMUI_CHECKPOINT_PATH`, verify `KAMUI_CHECKPOINT_STEP` and continue at the subsequent step. `/kamui/dataset` holds the optional dataset. Outputs belong under `/out`; run `train collect` to publish or retrieve outputs and ingest metrics before registering a checkpoint. The coordinator checks association and artifact digest without deserializing the workload checkpoint.
+- Infer creates `linear-json` services from a verified model with numeric weights and bias. Use `/proxy/health`, `/proxy/predict`, `/stop` and `/restart`. A model is checked again at restart. Existing legacy tunnel records can still be accessed under their live routes. New Ollama, llama.cpp, vLLM and arbitrary upstream services are unavailable.
+- PostgreSQL 17 recovery uses a live local executor or the authenticated manager bridge. Provision the project secret `db-{name}-password`. Export with `database backup SOURCE --output archive.kamui-pg` and restore with `database restore DESTINATION --input archive.kamui-pg`. The destination must be a different healthy managed instance in the same project. Keep the same coordinator signing key, which authenticates the archive. A successful result supplies the new database name. To adopt an existing pinned local volume, stop the old workload, wait for it to finish, then use `database start DB` for a health-enabled workload on the same volume. The destructive restore option is disabled.
+- S3 recovery uses a fresh namespace and durable cleanup. The operator bucket requires permissions for object operations, bucket listing and multipart listing and abort. Managed Docker volume backup remains local and offline.
+- SRE supports the persistent `service_unhealthy` rule, with optional same-project service workload ID. Alerts resolve on recovery and rearm after the cooldown. External delivery and telemetry beyond available measurements remain open.
+- Physical worker and GPU checks require corresponding hosts. Live GitHub and Tailscale acceptance require authorized provider configuration.
 
-**Completed this checkpoint (Phase 10):**
-- S3-compatible object storage backend (AWS SDK v2, MinIO compatible)
-- Automated object backup (tar bundles with SHA-256) and restore to isolated directories
-- Managed volumes can be backed up while offline and restored to a new logical `rst-…` volume on the original coordinator Docker engine. The manager has a dedicated archive scratch volume in Compose. Raw legacy named volumes stay in place and require an explicit migration before new mounts or backup.
-- PostgreSQL-native backup (pg_dump -Fc) and restore (pg_restore -Fc) via docker exec
-- **VERIFIED**: Database restore defaults to ISOLATED restore (creates restore_<name>_<timestamp>, runs pg_restore -Fc -d <isolated>, verifies table count)
-- **VERIFIED**: Force restore (?force=true) requires system admin authorization, runs pg_restore -Fc -c -d <existing>
-- CLI commands: `kamui-cloud backup create volume --volume NAME --project PROJECT`, `backup restore BACKUP --project PROJECT`, `backup restore-status RESTORE --project PROJECT`, and `backup restore-list BACKUP --project PROJECT`. Use `backup restore BACKUP --project PROJECT --export` for a verified filesystem export of an object archive. Native volume backup defaults to the locally available `busybox:1.37` helper, or an operator can set `KAMUI_BACKUP_HELPER_IMAGE`.
-- CLI commands: `kamui-cloud database backup`, `kamui-cloud database restore [--force]`
-- OpenAPI contracts updated for new backup/restore endpoints with force parameter
-- All tests pass (unit + integration)
-- Configurable workspace idle shutdown (auto + manual trigger) ✅
-
-**Current Train and Infer coverage.** Checkpoint list and registration, and model registration, use project-scoped, SHA-256-verified artifact records. Resume rejects unsupported execution with HTTP 501. Runtime names share generic configuration at the reviewed baseline. Actual model loading and model-derived output remain unverified.
+The sections below record earlier checkpoints. Use [backend acceptance](BACKEND_ACCEPTANCE.md) for current evidence and limits.
 
 ## Phase 04: Identity — Completed
 
@@ -331,8 +312,8 @@ These are marked **BLOCKED** per requirements — implementation is complete, li
 - `api/internal/objectstore/s3.go` — New: S3-compatible backend using AWS SDK v2 (MinIO, AWS S3 compatible)
 - `api/internal/objectstore/store.go` — Added `NewS3BackendFromConfig`, `S3Config` types
 - `api/internal/backup/backup.go` and `operations.go` — Verified filesystem exports and durable local project imports and Docker volume restores. Partially staged data is cleaned after failure or restart.
-- `api/internal/ops/ops.go` — Added `DatabaseBackup` (pg_dump -Fc), `DatabaseRestore` (pg_restore -Fc) via docker exec; **verified: defaults to isolated restore, force parameter for destructive overwrite**
-- `api/internal/http/services.go` — Added `BackupDatabase`, `RestoreDatabase`, `RestoreBackup` handlers; force parameter for destructive restore requires system admin
+- `api/internal/ops/ops.go` — Added `DatabaseBackup` (pg_dump -Fc), `DatabaseRestore` (pg_restore -Fc) via docker exec; superseded by verified independent-instance restore
+- `api/internal/http/services.go` — Added `BackupDatabase`, `RestoreDatabase`, `RestoreBackup` handlers; destructive restore is disabled
 - `api/internal/config/config.go` — Added S3 config: `S3Region`, `S3Endpoint`, `S3Bucket`, `S3AccessKeyID`, `S3SecretAccessKey`, `S3UsePathStyle`, `S3RootPrefix`
 - `api/cmd/api/core.go` — Wire S3 backend when `KAMUI_S3_BUCKET` et al are set
 - `cli/cmd/kamui-cloud/services.go` — Added `backup restore-objects`, `backup restore-volume`, `database backup`, `database restore [--force]` commands
@@ -515,28 +496,10 @@ These are marked **BLOCKED** per requirements — implementation is complete, li
 
 ---
 
-## Next Steps (Phase 13+ — Not Started)
-
-Phase 13: Collaboration — Quotas with enforcement, usage accounting, role-preserving sharing.
-Phase 14: SRE + Databases — Alert rules with dedup; PostgreSQL lifecycle verified live.
-Phase 15: Drop — Approval-gated transfers with checksums and expiry.
-
----
-
 ## Remote Commit SHA
 
-Use `git ls-remote origin refs/heads/feat/mobile-workspace-mvp` to read the current verified remote ref. The independent recovery baseline for this remediation was `d2c11f79e8ce3e5d153ef374e674bc338223b40b`.
-
----
+Verify the current feature ref with `git ls-remote origin refs/heads/feat/mobile-workspace-mvp`. This remediation started at `e043df0534177ea6bdae3ddea0a968548c4e3226`.
 
 ## Resume Instructions
 
-To resume work:
-1. `cd /Users/kyzenn/Projects/kamui-cloud`
-2. Review `git status` and `git diff` for pending changes
-3. Run `go test ./...` in `api/` and `cli/cmd/kamui-cloud/` to verify
-4. Configure GitHub OAuth env vars (`KAMUI_GITHUB_CLIENT_ID`, `KAMUI_GITHUB_CLIENT_SECRET`, `KAMUI_GITHUB_CALLBACK_URL`) to unblock live verification
-5. Install Tailscale daemon to unblock remote connectivity verification
-6. Commit and push coherent checkpoints to `feat/mobile-workspace-mvp`
-
-Continue from the first open item in [backend acceptance](BACKEND_ACCEPTANCE.md).
+Start with the next unimplemented Phase 14 slice. Implement durable native recovery reconciliation. Persist the destination ID and operation state before PostgreSQL creates a restore database, then exercise coordinator interruption before and after pg_restore. Build on the verified stop/start path when implementing one-call restart and the Redis and MariaDB adapters. Add narrowly scoped assigned-worker database operations. Coordinate remote Workspace provisioning and volume transfers through the existing fenced worker protocol. Reserve physical-host and GPU acceptance for suitable hardware. Run the targeted tests and update [backend acceptance](BACKEND_ACCEPTANCE.md) before each normal fast-forward checkpoint on this branch.
