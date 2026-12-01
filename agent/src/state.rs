@@ -23,7 +23,9 @@ fn home_from(agent_home: Option<&std::ffi::OsStr>, user_home: Option<&std::ffi::
     if let Some(dir) = agent_home {
         return PathBuf::from(dir);
     }
-    let home = user_home.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let home = user_home
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     home.join(".kamui-agent")
 }
 
@@ -59,8 +61,14 @@ mod tests {
     fn home_resolution_prefers_override() {
         let custom: &std::ffi::OsStr = "/tmp/custom".as_ref();
         let user: &std::ffi::OsStr = "/Users/test".as_ref();
-        assert_eq!(home_from(Some(custom), Some(user)), PathBuf::from("/tmp/custom"));
-        assert_eq!(home_from(None, Some(user)), PathBuf::from("/Users/test/.kamui-agent"));
+        assert_eq!(
+            home_from(Some(custom), Some(user)),
+            PathBuf::from("/tmp/custom")
+        );
+        assert_eq!(
+            home_from(None, Some(user)),
+            PathBuf::from("/Users/test/.kamui-agent")
+        );
         assert_eq!(home_from(None, None), PathBuf::from("./.kamui-agent"));
     }
 

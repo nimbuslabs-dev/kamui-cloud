@@ -198,11 +198,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("kamui-agent — Kamui Cloud worker agent");
             println!();
             println!("USAGE:");
-            println!("  kamui-agent capabilities [storage-path]     Print hardware capabilities as JSON");
-            println!("  kamui-agent enroll --url URL --token TOKEN  Enroll this device as a worker");
-            println!("  kamui-agent worker [--ca-file PATH]         Run the worker loop (requires enrollment)");
+            println!(
+                "  kamui-agent capabilities [storage-path]     Print hardware capabilities as JSON"
+            );
+            println!(
+                "  kamui-agent enroll --url URL --token TOKEN  Enroll this device as a worker"
+            );
+            println!(
+                "  kamui-agent worker [--ca-file PATH]         Run the worker loop (requires enrollment)"
+            );
             println!();
-            println!("Running without arguments keeps the legacy node-registration heartbeat mode.");
+            println!(
+                "Running without arguments keeps the legacy node-registration heartbeat mode."
+            );
             Ok(())
         }
         Some(_) => {

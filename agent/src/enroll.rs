@@ -36,11 +36,18 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         i += 1;
     }
     if url.is_empty() || token.is_empty() {
-        return Err("usage: kamui-agent enroll --url URL --token TOKEN [--name NAME] [--ca-file PATH]".into());
+        return Err(
+            "usage: kamui-agent enroll --url URL --token TOKEN [--name NAME] [--ca-file PATH]"
+                .into(),
+        );
     }
     let hostname = std::env::var("KAMUI_AGENT_HOSTNAME").unwrap_or_default();
     let response = Coordinator::enroll(&url, &token, &name, &hostname, ca_file.as_deref())?;
-    let display_name = if name.is_empty() { hostname_for_display() } else { name };
+    let display_name = if name.is_empty() {
+        hostname_for_display()
+    } else {
+        name
+    };
     state::save(&WorkerState {
         coordinator: url.trim_end_matches('/').to_string(),
         worker_id: response.worker_id.clone(),

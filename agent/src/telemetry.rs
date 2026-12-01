@@ -17,8 +17,10 @@ impl Sampler {
     }
 
     pub fn sample(&mut self) -> Telemetry {
-        self.system.refresh_cpu_specifics(CpuRefreshKind::everything());
-        self.system.refresh_memory_specifics(MemoryRefreshKind::everything());
+        self.system
+            .refresh_cpu_specifics(CpuRefreshKind::everything());
+        self.system
+            .refresh_memory_specifics(MemoryRefreshKind::everything());
         let cpu = self.system.global_cpu_usage();
         let cpu_pct = if cpu.is_finite() {
             Some(cpu.clamp(0.0, 100.0) as f64)
@@ -47,7 +49,9 @@ fn on_battery() -> Option<bool> {
                 if let Ok(status) = std::fs::read_to_string(path.join("status")) {
                     match status.trim() {
                         "Discharging" => return Some(true),
-                        "Charging" | "Full" | "Not charging" | "Unknown" => discharging = Some(false),
+                        "Charging" | "Full" | "Not charging" | "Unknown" => {
+                            discharging = Some(false)
+                        }
                         _ => {}
                     }
                 }
