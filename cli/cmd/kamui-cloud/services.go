@@ -705,6 +705,12 @@ func (a *app) databaseCommand() *cobra.Command {
 func (a *app) monitorCommand() *cobra.Command {
 	group := addProjectFlag(&cobra.Command{Use: "monitor", Short: "Operational monitoring and alerts"})
 	group.AddCommand(&cobra.Command{
+		Use: "telemetry WORKLOAD", Short: "Show measured runtime usage and resource reservations", Args: usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.serviceSend(cmd, "GET", svcProjectPath("/telemetry/"+args[0]), nil)
+		},
+	})
+	group.AddCommand(&cobra.Command{
 		Use: "status", Short: "Queue, workers and recent placement decisions", Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return a.serviceSend(cmd, "GET", "/v1/scheduler/status", nil)

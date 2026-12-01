@@ -98,6 +98,7 @@ func (h *servicesHandler) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/projects/{id}/alerts", h.ListAlertRules)
 	mux.HandleFunc("DELETE /v1/alerts/{alr}", h.DeleteAlertRule)
 	mux.HandleFunc("GET /v1/alerts/{alr}/events", h.ListAlertEvents)
+	mux.HandleFunc("GET /v1/projects/{id}/telemetry/{workload}", h.WorkloadTelemetry)
 	mux.HandleFunc("GET /v1/projects/{id}/databases", h.ListDatabases)
 	mux.HandleFunc("POST /v1/projects/{id}/databases", h.CreateDatabase)
 	mux.HandleFunc("GET /v1/projects/{id}/databases/{db}", h.GetDatabase)

@@ -720,6 +720,46 @@ paths:
         '202': { description: Starting on the original volume }
         '409': { description: Existing workload is active or the original volume needs recovery }
         default: { $ref: '#/components/responses/Error' }
+  /v1/projects/{id}/telemetry/{workload}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: workload, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: sampleWorkloadTelemetry
+      description: >
+        Samples one running local workload via Docker. Values are null when
+        unavailable. Memory is the raw cgroup usage including cache; CPU
+        millicores measure consumed CPU time over the last Docker interval.
+        Requires project workload read permission.
+      responses:
+        '200':
+          description: Runtime sample and scheduler reservation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workload_id, state, reserved, measured]
+                properties:
+                  workload_id: { type: string }
+                  state: { type: string }
+                  worker_id: { type: string }
+                  attempt: { type: integer }
+                  unknown_reason: { type: string }
+                  reserved:
+                    type: object
+                    nullable: true
+                    properties:
+                      cpu_millis: { type: integer }
+                      memory_bytes: { type: integer }
+                  measured:
+                    type: object
+                    nullable: true
+                    properties:
+                      observed_at: { type: string, format: date-time }
+                      cpu_millis: { type: number, nullable: true }
+                      memory_bytes: { type: integer, nullable: true }
+        '404': { description: No workload in this project }
+        default: { $ref: '#/components/responses/Error' }
   /v1/projects/{id}/databases/{db}/backup:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }

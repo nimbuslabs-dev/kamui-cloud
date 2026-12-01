@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/client"
 	"github.com/google/uuid"
+	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/auth"
 	"github.com/nimbuslabs-dev/kamui-cloud/api/internal/core"
 )
 
@@ -129,6 +131,23 @@ func TestDockerServiceHealthAlert(t *testing.T) {
 			return true
 		})
 	}
+	manager := httptest.NewServer(auth.Middleware("telemetry-fixture")(core.BridgeHandler(executor)))
+	defer manager.Close()
+	bridge, err := core.NewBridge(manager.URL, "telemetry-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control("sh", "-c", "timeout 6 sh -c 'while :; do :; done' </dev/null >/dev/null 2>&1 &")
+	measurement, err := store.SampleWorkload(ctx, "default", workload.ID, bridge)
+	if err != nil || measurement.Measured == nil || measurement.Measured.CPUMillis == nil ||
+		measurement.Measured.MemoryBytes == nil || measurement.Reserved == nil ||
+		*measurement.Measured.MemoryBytes == uint64(measurement.Reserved.MemoryBytes) {
+		t.Fatalf("missing independent Docker sample: %+v, %v", measurement, err)
+	}
+	t.Logf("Docker measured %.1f millicores and %d bytes at %s; reserved %d millicores and %d bytes",
+		*measurement.Measured.CPUMillis, *measurement.Measured.MemoryBytes, measurement.Measured.ObservedAt.Format(time.RFC3339Nano),
+		measurement.Reserved.CPUMillis, measurement.Reserved.MemoryBytes)
+
 	control("rm", "/tmp/health")
 	wait("firing alert", func() bool {
 		events, err := store.ListAlertEvents(ctx, rule.ID, 20)

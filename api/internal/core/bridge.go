@@ -110,6 +110,12 @@ func BridgeHandler(executor Executor) http.Handler {
 			err = executor.Stop(ctx, input.Ref)
 		case "remove":
 			err = executor.Remove(ctx, input.Ref)
+		case "sample":
+			if sampler, ok := executor.(WorkloadSampler); ok {
+				result, err = sampler.SampleWorkload(ctx, input.Ref)
+			} else {
+				err = ErrInvalidContainer
+			}
 		case "logs":
 			result, err = executor.Logs(ctx, input.Ref)
 		default:
